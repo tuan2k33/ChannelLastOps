@@ -66,6 +66,7 @@ class Ctx:
         self.graph_in = {i.name for i in self.g.input} - set(self.inits)
         self.graph_out = [o.name for o in self.g.output]
         self.nodes, self.new_inits, self.phys, self.k, self.uses_plugins = [], [], {}, 0, False
+        self.fused = set()  # ids of original nodes already emitted as part of a lowering (a Q folded into a plugin)
         self.stats = defaultdict(int)
 
     # ---- facts about the original graph

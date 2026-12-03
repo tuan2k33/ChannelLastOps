@@ -6,11 +6,14 @@
   ConvTranspose kernel == stride    -> MatMul + pixel shuffle (Reshape / Transpose of inner axes / Reshape)
 INT8: a per-tensor Q/DQ in front of a Slice/Concat is re-applied after it (TensorRT then still sees DequantizeLinear -> MatMul), and
 when act scale x weight scale falls in the FP16 subnormal range (TensorRT's Myelin INT8 GEMMs multiply the two in FP16, Cask convs did
-it in FP32) the weight scales are raised by 2^n and the output multiplied by 2^-n."""
+it in FP32) the weight scales are raised by 2^n and the output multiplied by 2^-n. The depthwise plugin reads INT8 when its input is a
+per-tensor symmetric Q/DQ (the scale folded into the weights) and writes INT8 when its only consumer is one (the Q folded into the store)."""
 import itertools
 from typing import List, Tuple, Union
 
 import numpy as np, tensorrt as trt, tensorrt.plugin as trtp
+
+from onnx import TensorProto
 
 from . import plugin
 from .core import RANKS, Lower, window
@@ -139,6 +142,19 @@ def emit(ctx, n):
     _bias(ctx, n, _matmul(ctx, n, x, f, a, _act_scale(ctx, n, sz)), out)
 
 
+def _int8_q(ctx, q, dq=None):
+    """Scale of a per-tensor symmetric INT8 QuantizeLinear (and its DequantizeLinear), else None."""
+    s = ctx.const(q.input[1])
+    if s is None or s.size != 1 or ctx.elem(q.output[0]) != TensorProto.INT8:
+        return None
+    for nd in (q, dq):
+        if nd is not None and len(nd.input) > 2 and nd.input[2]:
+            z = ctx.const(nd.input[2])
+            if z is None or np.any(z):
+                return None
+    return float(s)
+
+
 def _emit_dw(ctx, n, a, out):
     nd, C = a["nd"], a["co"]
     pad3 = lambda v, fill: (fill,) * (3 - nd) + tuple(v)
@@ -146,7 +162,25 @@ def _emit_dw(ctx, n, a, out):
     b, e = pad3(a["p"][0], 0), pad3(a["p"][1], 0)
     wf = np.moveaxis(ctx.float_weight(a["w"])[:, 0], 0, -1).reshape(*k, C)   # [kd, kh, kw, C]
     bias = ctx.const(n.input[2]).astype(np.float32) if len(n.input) > 2 and n.input[2] else np.zeros(C, np.float32)
-    x = ctx.get(n.input[0], 1)
+    ot, qo = 0, 0.0  # output type: 0 as the input, 1 FP16, 2 FP32, 3 INT8 (scale qo)
+    src = ctx.qdq_source(n.input[0])
+    qi = _int8_q(ctx, src[1], src[2]) if src else None
+    if qi is not None:  # read the INT8 tensor, the scale goes into the weights
+        x = ctx.get(src[1].output[0], 1)
+        wf = wf * qi
+        ot = {TensorProto.FLOAT16: 1, TensorProto.FLOAT: 2}.get(ctx.elem(n.input[0]), 1)
+    else:
+        x = ctx.get(n.input[0], 1)
+    cs = ctx.cons.get(n.output[0], [])
+    if len(cs) == 1 and cs[0][0].op_type == "QuantizeLinear" and cs[0][1] == 0 and n.output[0] not in ctx.graph_out:
+        qn = cs[0][0]
+        so = _int8_q(ctx, qn)
+        if so is not None:  # write INT8: the Q is done in the store and not emitted
+            ctx.fused.add(id(qn))
+            out, ot, qo = ctx.out(qn.output[0], 1), 3, 1.0 / so
+            ctx.stats["Q folded into dwconv"] += 1
+    if qi is not None:
+        ctx.stats["DQ folded into dwconv"] += 1
     shp = ctx.shape(n.input[0]) or [None] * (nd + 2)
     S = pad3(shp[2:], 1)
     flat = ctx.flat and all(S)
@@ -155,7 +189,7 @@ def _emit_dw(ctx, n, a, out):
     osz = [(S[i] + b[i] + e[i] - d[i] * (k[i] - 1) - 1) // s[i] + 1 if S[i] else 0 for i in range(3)]
     y = plugin.node(ctx, "dwconv", [x, ctx.init(wf.astype(np.float32), n.input[1]), ctx.init(bias, "bias")], [ctx.fresh("dw") if flat else out],
                     nd=nd, kd=k[0], kh=k[1], kw=k[2], sd=s[0], sh=s[1], sw=s[2], pd0=b[0], ph0=b[1], pw0=b[2], pd1=e[0], ph1=e[1], pw1=e[2],
-                    dd=d[0], dh=d[1], dw=d[2], fd=S[0] if flat else 0, fh=S[1] if flat else 0, fw=S[2] if flat else 0)
+                    dd=d[0], dh=d[1], dw=d[2], fd=S[0] if flat else 0, fh=S[1] if flat else 0, fw=S[2] if flat else 0, ot=ot, qo=qo)
     if flat:
         ctx.add("Reshape", [y, ctx.i64([-1, *osz[3 - nd:], C])], outputs=[out])
 
@@ -206,9 +240,16 @@ CUDA = r"""
 // a thread = VEC consecutive channels of a TH x TW tile of output pixels (one output depth); for every filter depth it walks the RH
 // input rows of the tile once, each loaded as RW pixels x VEC channels (one VEC-wide load per pixel), and adds every row into the
 // output rows it belongs to. Consecutive threads = consecutive channel groups (coalesced).
-union Pack { VT v; T e[VEC]; };
+template <typename E, typename V> union Pack { V v; E e[VEC]; };
+__device__ __forceinline__ TO store(float a) {
+#if OUT_I8
+    return (TO)fminf(fmaxf(rintf(a * QO), -128.f), 127.f);  // QuantizeLinear: round half to even, saturate
+#else
+    return (TO)a;
+#endif
+}
 extern "C" __global__ void __launch_bounds__(256) dwconv(const T* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
-        int N, int D, int H, int W, int OD, int OH, int OW, T* __restrict__ y) {
+        int N, int D, int H, int W, int OD, int OH, int OW, TO* __restrict__ y) {
     constexpr int CV = C / VEC;
     constexpr int RW = (TW - 1) * SW + (KW - 1) * DW + 1, RH = (TH - 1) * SH + (KH - 1) * DH + 1;
     const int tilesW = (OW + TW - 1) / TW, tilesH = (OH + TH - 1) / TH;
@@ -241,7 +282,7 @@ extern "C" __global__ void __launch_bounds__(256) dwconv(const T* __restrict__ x
             #pragma unroll
             for (int k = 0; k < RW; k++) {
                 const int iw = iw0 + k;
-                Pack p;
+                Pack<T, VT> p;
                 if (iw >= 0 && iw < W) p.v = *reinterpret_cast<const VT*>(xp + ((size_t)ih * W + iw) * C);
                 #pragma unroll
                 for (int v = 0; v < VEC; v++) row[k][v] = (iw >= 0 && iw < W) ? LD(p.e[v]) : 0.f;
@@ -270,10 +311,10 @@ extern "C" __global__ void __launch_bounds__(256) dwconv(const T* __restrict__ x
         #pragma unroll
         for (int q = 0; q < TW; q++) {
             if (ow0 + q >= OW) continue;
-            Pack p;
+            Pack<TO, VTO> p;
             #pragma unroll
-            for (int v = 0; v < VEC; v++) p.e[v] = (T)acc[o][q][v];
-            *reinterpret_cast<VT*>(y + ((((size_t)n * OD + od) * OH + oh0 + o) * OW + ow0 + q) * C + c0) = p.v;
+            for (int v = 0; v < VEC; v++) p.e[v] = store(acc[o][q][v]);
+            *reinterpret_cast<VTO*>(y + ((((size_t)n * OD + od) * OH + oh0 + o) * OW + ow0 + q) * C + c0) = p.v;
         }
     }
 }
@@ -282,16 +323,18 @@ extern "C" __global__ void __launch_bounds__(256) dwconv(const T* __restrict__ x
 # (RTX 3050 Ti, batch 64: 18 layers 4.7 ms vs 9.4 ms for one channel x 4 pixels per thread); TensorRT times the others per layer.
 # Larger tiles spill registers. 1D convs use TH = 1.
 TACTICS = {1: (4, 4, 2), 2: (3, 4, 2), 3: (1, 4, 4), 4: (4, 8, 1)}
-VT = {2: "unsigned short", 4: "unsigned int", 8: "uint2", 16: "uint4"}
+VT = {1: "unsigned char", 2: "unsigned short", 4: "unsigned int", 8: "uint2", 16: "uint4"}
+SIZE = {trt.int8: 1, trt.float16: 2, trt.float32: 4}
+OT = {1: trt.float16, 2: trt.float32, 3: trt.int8}
 
 
-def _config(tactic, C, dt, oned):
+def _config(tactic, C, dt, odt, oned):
     th, tw, vec = TACTICS.get(tactic, TACTICS[1])
     if oned:
         th, tw = 1, th * tw
     while C % vec:
         vec //= 2
-    return th, tw, vec, VT[vec * (2 if dt == trt.float16 else 4)]
+    return th, tw, vec, VT[vec * SIZE[dt]], VT[vec * SIZE[odt]]
 
 
 def _dims(x, nd, fd, fh, fw):
@@ -315,30 +358,33 @@ def _out3(D, H, W, kd, kh, kw, sd, sh, sw, pd0, ph0, pw0, pd1, ph1, pw1, dd, dh,
 
 @trtp.register("nhwc::dwconv")
 def dwconv_desc(x: trtp.TensorDesc, w: trtp.TensorDesc, b: trtp.TensorDesc, nd: int, kd: int, kh: int, kw: int, sd: int, sh: int, sw: int,
-                pd0: int, ph0: int, pw0: int, pd1: int, ph1: int, pw1: int, dd: int, dh: int, dw: int, fd: int, fh: int, fw: int
-                ) -> trtp.TensorDesc:
+                pd0: int, ph0: int, pw0: int, pd1: int, ph1: int, pw1: int, dd: int, dh: int, dw: int, fd: int, fh: int, fw: int,
+                ot: int, qo: float) -> trtp.TensorDesc:
     N, D, H, W, C = _dims(x, nd, fd, fh, fw)
     o = _out3(D, H, W, kd, kh, kw, sd, sh, sw, pd0, ph0, pw0, pd1, ph1, pw1, dd, dh, dw)
+    dt = OT.get(ot, x.dtype)
     if fh:
-        return trtp.from_shape_expr((plugin.mul(N, *o), C), x.dtype)
-    return trtp.from_shape_expr((N, *o[3 - nd:], C), x.dtype)
+        return trtp.from_shape_expr((plugin.mul(N, *o), C), dt)
+    return trtp.from_shape_expr((N, *o[3 - nd:], C), dt)
 
 
 @trtp.autotune("nhwc::dwconv")
 def dwconv_tune(x: trtp.TensorDesc, w: trtp.TensorDesc, b: trtp.TensorDesc, outputs: Tuple[trtp.TensorDesc]) -> List[trtp.AutoTuneCombination]:
-    return [trtp.AutoTuneCombination("FP16|FP32, FP32|FP32, FP32|FP32, FP16|FP32", "LINEAR", list(TACTICS))]
+    ts = ("FP16", "FP32", "INT8")
+    return [trtp.AutoTuneCombination(f"{i}, FP32, FP32, {o}", "LINEAR", list(TACTICS)) for i in ts for o in ts]
 
 
 @trtp.aot_impl("nhwc::dwconv")
 def dwconv_aot(x: trtp.TensorDesc, w: trtp.TensorDesc, b: trtp.TensorDesc, nd: int, kd: int, kh: int, kw: int, sd: int, sh: int, sw: int,
                pd0: int, ph0: int, pw0: int, pd1: int, ph1: int, pw1: int, dd: int, dh: int, dw: int, fd: int, fh: int, fw: int,
-               outputs: Tuple[trtp.TensorDesc], tactic: int
+               ot: int, qo: float, outputs: Tuple[trtp.TensorDesc], tactic: int
                ) -> Tuple[Union[str, bytes], Union[str, bytes], trtp.KernelLaunchParams, trtp.SymExprs]:
     N, D, H, W, C = _dims(x, nd, fd, fh, fw)
     C = plugin.const(C)
-    th, tw, vec, vt = _config(tactic, C, x.dtype, nd == 1)
-    code = plugin.ptx(CUDA, T=plugin.ctype(x.dtype), C=C, KD=kd, KH=kh, KW=kw, SD=sd, SH=sh, SW=sw, PD=pd0, PH=ph0, PW=pw0,
-                      DD=dd, DH=dh, DW=dw, TH=th, TW=tw, VEC=vec, VT=vt)
+    odt = outputs[0].dtype
+    th, tw, vec, vt, vto = _config(tactic, C, x.dtype, odt, nd == 1)
+    code = plugin.ptx(CUDA, T=plugin.ctype(x.dtype), TO=plugin.ctype(odt), C=C, KD=kd, KH=kh, KW=kw, SD=sd, SH=sh, SW=sw, PD=pd0, PH=ph0,
+                      PW=pw0, DD=dd, DH=dh, DW=dw, TH=th, TW=tw, VEC=vec, VT=vt, VTO=vto, OUT_I8=int(odt == trt.int8), QO=f"{float(qo)!r}f")
     od, oh, ow = _out3(D, H, W, kd, kh, kw, sd, sh, sw, pd0, ph0, pw0, pd1, ph1, pw1, dd, dh, dw)
     grid = plugin.mul(N, od, plugin.cdiv(oh, th), plugin.cdiv(ow, tw), C // vec)
     p = trtp.KernelLaunchParams()

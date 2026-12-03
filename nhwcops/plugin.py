@@ -28,7 +28,7 @@ def ptx(src, **defines):
 
 
 def ctype(dt):
-    return {trt.float16: "__half", trt.float32: "float"}[dt]
+    return {trt.float16: "__half", trt.float32: "float", trt.int8: "signed char"}[dt]
 
 
 def const(e):

@@ -198,3 +198,25 @@ def test_qdq_fp16_subnormal_scales():
     err, mag, st = run(m, {"x": x}, fp16=True, expect=["Conv"])
     assert st.get("INT8 scales unsubnormalized", 0) == 1, st
     assert err <= 0.02 * mag, (err, mag)  # without the fix: ~45% of |ref|
+
+
+def _qdw(out_q, k=7, nd=2):
+    """Q/DQ -> depthwise conv [-> Q/DQ]: the plugin reads (and writes) INT8."""
+    shape = [N, C, H, W] if nd == 2 else SHAPES[nd]
+    nodes = [h.make_node("QuantizeLinear", ["x", "s", "z"], ["q"]), h.make_node("DequantizeLinear", ["q", "s", "z"], ["dq"]),
+             h.make_node("Conv", ["dq", "w", "b"], ["c" if out_q else "y"], kernel_shape=[k] * nd, pads=[k // 2] * 2 * nd, group=C)]
+    if out_q:
+        nodes += [h.make_node("QuantizeLinear", ["c", "s2", "z"], ["q2"]), h.make_node("DequantizeLinear", ["q2", "s2", "z"], ["y"])]
+    return model(nodes, {"x": shape}, ["y"], {"s": np.array(3 / 127, np.float32), "s2": np.array(4 / 127, np.float32),
+                                              "z": np.array(0, np.int8), "w": randn(C, 1, *([k] * nd), scale=0.1), "b": randn(C, scale=0.1)})
+
+
+@pytest.mark.parametrize("out_q", [False, True])
+@pytest.mark.parametrize("nd", [1, 2])
+def test_qdq_depthwise_int8_io(out_q, nd):
+    x = randn(*([N, C, H, W] if nd == 2 else SHAPES[nd]))
+    for fp16 in (False, True):
+        from util import run
+        err, mag, st = run(_qdw(out_q, nd=nd), {"x": x}, fp16=fp16, plugins=1)
+        assert st.get("DQ folded into dwconv") == 1 and st.get("Q folded into dwconv", 0) == int(out_q), st
+        assert err <= (4 / 127 + 2e-3 * mag if out_q else 3e-2 * mag), (fp16, err, mag)  # one INT8 step (+ FP16 rounding of the DQ)

@@ -127,6 +127,8 @@ def rewrite(model, io="keep", conv="keep", skip=(), flat=False):
         ctx.phys[(t, ctx.io_layout(t))] = t
     for i, n in enumerate(ctx.g.node):
         k = kinds[i]
+        if id(n) in ctx.fused:
+            continue
         if k[0] == "lower" and layout(n.output[k[1].data_out[0]]) == 1:
             k[1].emit(ctx, n)
             ctx.stats[f"{n.op_type} -> NHWC"] += 1
