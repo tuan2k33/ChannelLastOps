@@ -61,8 +61,12 @@ Not handled: LRN, LpPool, Col2Im, DeformConv, 1D/3D convs and pools, GridSample 
 |---|---|---|---|---|
 | timm ConvNeXt-T, FP16, 224 | original | 3.36 / 9.66 / 69.24 | 16.6 ms | |
 | | nhwcops | **2.65 / 8.28 / 60.51** | 0.2 ms | 0.99999 |
-| DINOv3 ConvNeXt-T INT8 Q/DQ (ModelTemplate Classifier, uint8 NHWC image in) | original | 3.00 / 7.60 / 49.85 | 15.0 ms | |
-| | nhwcops | **1.95 / 5.85 / 39.47** | 0 ms | 0.99945 |
+| DINOv3 ConvNeXt-T INT8 Q/DQ (ModelTemplate Classifier, uint8 NHWC image in) | original | 2.81 / 7.04 / 46.04 | 14.2 ms | |
+| | nhwcops | **1.91 / 5.54 / 36.11** | 0 ms | 0.99946 |
+
+`dwconv`: a thread computes a 4x4 output tile for 2 channels (one 4-byte load per input pixel, each input row loaded once per tile);
+TensorRT picks per layer among 4 tile shapes (plugin tactics). The 18 ConvNeXt-T depthwise layers take 4.8 ms at batch 64 (9.6 ms
+with one channel x 4 pixels per thread; ~3.4 ms is the bandwidth bound of this GPU). The timm FP16 row was measured with the old kernel.
 
 Build at opt level 3 (default): 0 transposes and 0 reformats in the engine. At opt level 5 TensorRT stores Myelin's 4D tensors as
 NHWC8, which for an [N, H, W, C] tensor treats H as the channel axis, and puts a Reformat on each side of every plugin (plugins are

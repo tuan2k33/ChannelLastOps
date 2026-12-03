@@ -119,3 +119,9 @@ def test_roi_align(mode, ctm, sr):
     m = model([h.make_node("RoiAlign", ["x", "r", "i"], ["y"], mode=mode, coordinate_transformation_mode=ctm, sampling_ratio=sr,
                            output_height=3, output_width=4, spatial_scale=0.9)], {"x": [N, C, H, W], "r": [4, 4]}, ["y"], {"i": bi})
     check(m, {"x": randn(N, C, H, W), "r": rois}, expect=["RoiAlign"], plugins=1, tol=1e-4, tol16=3e-2)
+
+
+@pytest.mark.parametrize("c", [15, 18])
+def test_conv_depthwise_odd_channels(c):
+    """C not a multiple of the per-thread channel count: narrower vector loads."""
+    check(conv_model(7, 1, (3,) * 4, 1, group=c, cin=c, cout=c), {"x": randn(N, c, H, W)}, expect=["Conv"], plugins=1)
