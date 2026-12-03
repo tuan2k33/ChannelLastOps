@@ -12,9 +12,9 @@ HEADER = "#include <cuda_fp16.h>\n#define LD(p) ((float)(p))\n"
 
 @cache
 def arch():
-    """compute_XY of the GPU that builds the engine (TensorRT engines are tied to it anyway); NHWCOPS_ARCH=87 overrides."""
-    if os.environ.get("NHWCOPS_ARCH"):
-        return f"compute_{os.environ['NHWCOPS_ARCH']}"
+    """compute_XY of the GPU that builds the engine (TensorRT engines are tied to it anyway); CHANNELLAST_ARCH=87 overrides."""
+    if os.environ.get("CHANNELLAST_ARCH"):
+        return f"compute_{os.environ['CHANNELLAST_ARCH']}"
     from cuda.core import Device
     return "compute_" + "".join(map(str, Device().compute_capability))
 

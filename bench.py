@@ -8,8 +8,8 @@ from pathlib import Path
 
 import numpy as np, onnx, torch
 
-from nhwcops import rewrite
-from nhwcops.engine import Engine, build
+from channellast import rewrite
+from channellast.engine import Engine, build
 
 CACHE = Path(__file__).resolve().parent / "cache"
 
@@ -43,11 +43,17 @@ def main():
     ap.add_argument("--batches", default="1,8,64")
     ap.add_argument("--opt-level", type=int, default=3)
     ap.add_argument("--dtype", default="float16")
+    ap.add_argument("--flat", action="store_true", help="also the --flat rewrite ([N*H*W, C] region)")
     a = ap.parse_args()
     path = export_timm(a.model.split(":", 1)[1]) if a.model.startswith("timm:") else Path(a.model)
     m = onnx.load(path)
     m2, st = rewrite(m)
     print({k: v for k, v in st.items()})
+    variants = [("original", m), ("nhwc", m2)]
+    if a.flat:
+        m3, st3 = rewrite(m, flat=True)
+        print({k: v for k, v in st3.items() if "flat" in k})
+        variants.append(("nhwc-flat", m3))
     rest = tuple(int(v) for v in a.shape.split("x"))
     bs = [int(b) for b in a.batches.split(",")]
     shapes = {a.input: ((1,) + rest, (bs[-1],) + rest, (bs[-1],) + rest)}
@@ -55,7 +61,7 @@ def main():
     x = rng.integers(0, 256, (bs[-1],) + rest).astype(a.dtype) if a.dtype == "uint8" else rng.standard_normal((bs[-1],) + rest).astype(a.dtype)
     outs = {}
     CACHE.mkdir(exist_ok=True)
-    for tag, model in (("original", m), ("nhwc", m2)):
+    for tag, model in variants:
         eng_path = CACHE / f"{path.stem}-{tag}-o{a.opt_level}.engine"
         build(model, eng_path, shapes, a.opt_level)
         e = Engine(eng_path)
@@ -64,9 +70,11 @@ def main():
         k, move, tot = profile(eng_path, a.input, f"{bs[-1]}x" + "x".join(map(str, rest)))
         print(f"{tag:9s} batch {'/'.join(map(str, bs))}: {' / '.join(f'{t:.2f}' for t in ms)} ms | profile at {bs[-1]}: {k} kernels, "
               f"{move:.2f} of {tot:.2f} ms in transposes/reformats/copies", flush=True)
-    o, n = outs["original"], outs["nhwc"]
-    cos = (o * n).sum(1) / np.linalg.norm(o, axis=1) / np.linalg.norm(n, axis=1)
-    print(f"cos(original, nhwc) mean {cos.mean():.5f} min {cos.min():.5f}")
+    o = outs["original"]
+    for tag in list(outs)[1:]:
+        n = outs[tag]
+        cos = (o * n).sum(1) / np.linalg.norm(o, axis=1) / np.linalg.norm(n, axis=1)
+        print(f"cos(original, {tag}) mean {cos.mean():.5f} min {cos.min():.5f}")
 
 
 if __name__ == "__main__":

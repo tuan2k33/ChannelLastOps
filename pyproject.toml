@@ -1,0 +1,14 @@
+[project]
+name = "channellast"
+version = "0.1.0"
+description = "Channels-last rewrite of the ONNX ops fixed to NCHW (Conv, pools, norms...) for TensorRT: standard ops + AOT NVRTC plugins"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = ["onnx", "numpy", "tensorrt", "cuda-core"]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["channellast"]

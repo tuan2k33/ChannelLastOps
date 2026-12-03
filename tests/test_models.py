@@ -5,8 +5,8 @@ from pathlib import Path
 
 import numpy as np, onnx, onnxruntime as ort, pytest, torch
 
-from nhwcops import rewrite
-from nhwcops.engine import Engine, build
+from channellast import rewrite
+from channellast.engine import Engine, build
 
 OUT = Path(__file__).resolve().parent.parent / "cache"
 
@@ -66,3 +66,21 @@ def test_model(name):
         assert st["plugin nodes"] == 3 and st["transposes after"] <= 1, st
     else:
         assert st.get("plugin nodes", 0) == 0 and st.get("transposes after", 0) == 0, st
+
+
+@pytest.mark.parametrize("name", ["convnext_atto", "tcn1d", "resnet18"])
+def test_model_flat(name):
+    """--flat: the channels-last region on [N*spatial, C]; all-conv nets have no such region and stay as they are."""
+    m = export(name, nets()[name]())
+    x = np.random.default_rng(0).standard_normal(SHAPE.get(name, (2, 3, 96, 96))).astype(np.float32)
+    ref = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    m2, st = rewrite(m, flat=True)
+    for o in (3, 5):
+        got = Engine(build(m2, opt_level=o))(x)[0]
+        cos = float((ref * got).sum() / np.linalg.norm(ref) / np.linalg.norm(got))
+        print(name, o, st, f"cos {cos:.6f}")
+        assert cos > 0.9999, (o, cos)
+    if name == "resnet18":
+        assert not st.get("flat ops"), st
+    else:
+        assert st["flat ops"] > 10 * st["flat reshapes"], st

@@ -181,17 +181,9 @@ def _emit_dw(ctx, n, a, out):
             ctx.stats["Q folded into dwconv"] += 1
     if qi is not None:
         ctx.stats["DQ folded into dwconv"] += 1
-    shp = ctx.shape(n.input[0]) or [None] * (nd + 2)
-    S = pad3(shp[2:], 1)
-    flat = ctx.flat and all(S)
-    if flat:  # [N*D*H*W, C] at the plugin: a 2D tensor can only be LINEAR, so TensorRT cannot put a vectorized format next to it
-        x = ctx.add("Reshape", [x, ctx.i64([-1, C])])
-    osz = [(S[i] + b[i] + e[i] - d[i] * (k[i] - 1) - 1) // s[i] + 1 if S[i] else 0 for i in range(3)]
-    y = plugin.node(ctx, "dwconv", [x, ctx.init(wf.astype(np.float32), n.input[1]), ctx.init(bias, "bias")], [ctx.fresh("dw") if flat else out],
-                    nd=nd, kd=k[0], kh=k[1], kw=k[2], sd=s[0], sh=s[1], sw=s[2], pd0=b[0], ph0=b[1], pw0=b[2], pd1=e[0], ph1=e[1], pw1=e[2],
-                    dd=d[0], dh=d[1], dw=d[2], fd=S[0] if flat else 0, fh=S[1] if flat else 0, fw=S[2] if flat else 0, ot=ot, qo=qo)
-    if flat:
-        ctx.add("Reshape", [y, ctx.i64([-1, *osz[3 - nd:], C])], outputs=[out])
+    plugin.node(ctx, "dwconv", [x, ctx.init(wf.astype(np.float32), n.input[1]), ctx.init(bias, "bias")], [out],
+                nd=nd, kd=k[0], kh=k[1], kw=k[2], sd=s[0], sh=s[1], sw=s[2], pd0=b[0], ph0=b[1], pw0=b[2], pd1=e[0], ph1=e[1], pw1=e[2],
+                dd=d[0], dh=d[1], dw=d[2], fd=0, fh=0, fw=0, ot=ot, qo=qo)  # fd, fh, fw: set by flatten.py for [N*D*H*W, C] I/O
 
 
 # ---- ConvTranspose with kernel == stride: each input pixel writes its own k-patch

@@ -1,18 +1,16 @@
 # SPRINT (2026-12-03)
 
 ## Doing
-- First version done: rewrite + plugins (dwconv, pool2d, grid_sample, roi_align), 53 tests vs onnxruntime, bench on ConvNeXt-T.
-  Next command: `python bench.py <onnx> ...` on more models.
+- Renamed TensorRT-nhwcOps -> ChannelLastOps (package `channellast`). ModelTemplate's ConvNeXt backbone on HF is now the `--flat`
+  rewrite, built through `channellast.engine.build`.
+  Next command: `python bench.py <onnx> --flat ...` on more models (detection / seg necks: GridSample, RoiAlign, DepthToSpace users).
 
 ## Next
-- Opt level 5: Myelin picks NHWC8 (H as channel) for its 4D tensors; `--flat` removes the reformats around plugins but Myelin converts
-  inside its kernels (47.2 vs 44.4 ms original). Idea left: flatten the whole NHWC region to [N*H*W, C] (LN, MatMul, Add, GELU are
-  happy in 2D; only plugins / patchify need H, W), so no 4D tensor is left for Myelin to vectorize.
-- dwconv kernel: 4x4 tile x 2 channels done (4.8 ms / 18 layers, bound ~3.4 ms). Left: shared-memory input tile, ncu profile.
-- Q/DQ: let dwconv read int8 / write int8 (fuse the Q after it), the ModelTemplate dwln idea without the LayerNorm.
-- Myelin INT8 GEMM FP16-subnormal scale product (act x weight scale < 6e-5) on lowered MatMuls: port `unsubnormal` from ModelTemplate if a model hits it.
+- dwconv kernel: shared-memory input tile, ncu profile (4.8 ms / 18 layers, bound ~3.4 ms; not bandwidth-bound yet).
+- `--flat` as the default once more models are checked (equal or faster everywhere measured so far).
 - Transpose of [N, C, 1, 1] tensors -> Reshape (free); stem input transpose cost model (3-channel input kept NCHW today).
-- Try on Jetson (build there), and on detection/seg necks (GridSample / RoiAlign / DepthToSpace users).
-- License for the repo (not chosen yet), GitHub only through /push.
+- Jetson: `jetson/` scripts written, not run. Check whether the JetPack's TensorRT has `tensorrt.plugin.aot_impl`.
+- Old venv `~/.dev/venvs/TensorRT-nhwcOps` is unused since the rename (the user can delete it).
+- Public on GitHub (Apache-2.0, user 2026-12-03) through /push: the ModelTemplate HF card and README link it, pip install git+https.
 
 ## Stuck

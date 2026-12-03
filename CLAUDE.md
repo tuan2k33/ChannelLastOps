@@ -1,42 +1,107 @@
 # CLAUDE.md
 
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
 ## Goal
 
-Make the ops ONNX fixes to NCHW (Conv, ConvTranspose, pools, BatchNorm / InstanceNorm / GroupNorm, DepthToSpace / SpaceToDepth,
-GridSample, RoiAlign) run channels-last on TensorRT, so graphs that mix them with last-axis ops (ConvNeXt-style depthwise + LayerNorm)
-lose the transposes around them. Standard ONNX ops wherever an equivalent exists; NHWC CUDA kernels as TensorRT AOT Python plugins
-(NVRTC, PTX stored in the engine) only where none does. Started 2026-12-03 from ModelTemplate/Classifier, where the 36 transposes
-around DINOv3 ConvNeXt-T's depthwise convs were the cost left.
+ONNX fixes some ops to NCHW: Conv, ConvTranspose, pools, BatchNorm / InstanceNorm / GroupNorm, DepthToSpace / SpaceToDepth, GridSample
+and RoiAlign. This repo makes them run channels-last on TensorRT, so graphs that mix them with last-axis ops (ConvNeXt-style depthwise +
+LayerNorm) lose the transposes around them.
+
+- Use standard ONNX ops wherever an equivalent exists.
+- Write NHWC CUDA kernels only where none does. They ship as TensorRT AOT Python plugins: NVRTC compiles them and the PTX is stored in
+  the engine.
+- Origin: started 2026-12-03 from ModelTemplate/Classifier, where the 36 transposes around DINOv3 ConvNeXt-T's depthwise convs were the
+  cost left. The repo was named TensorRT-nhwcOps until the same day.
+- Public on GitHub (github.com/tuan2k33/ChannelLastOps, Apache-2.0, the user's decision 2026-12-03); ModelTemplate's HF model card links it.
+- Consumer: ModelTemplate/Classifier installs this package (`pip install -e`, `--no-deps`) and builds its ConvNeXt backbone with
+  `channellast.engine.build`.
 
 ## Commands
 
-Run from the repo root with `.venv/bin/python` (env = the shared base env: TensorRT 11.5, cuda.core, onnx, onnxruntime, torch, timm).
+Run from the repo root with `.venv/bin/python`. The venv is a `mkproj` venv that sees the shared base env (TensorRT 11.5, cuda.core,
+onnx, onnxruntime, torch, timm). `pyproject.toml` only makes the package installable elsewhere.
 
 ```bash
-python -m pytest -q tests                     # every op vs onnxruntime (FP32 + FP16) and whole models (~4 min)
-python -m pytest -q tests/test_ops.py -k dw   # one group
-python convert.py in.onnx out.onnx [--engine e.engine --shapes x:1x3x224x224,8x3x224x224,64x3x224x224]
-python bench.py timm:convnext_tiny            # original vs rewritten: ms at batch 1/8/64, transpose time, cosine
+python -m pytest -q tests                                   # every op vs onnxruntime (FP32 + FP16) + whole models (~15 min)
+python -m pytest -q tests/test_ops.py -k "depthwise"        # one group / one test by name
+python -m pytest -q tests/test_models.py -k convnext_atto   # one whole model
+python convert.py in.onnx out.onnx [--flat] [--engine e.engine --shapes x:1x3x224x224,8x3x224x224,64x3x224x224] [--opt-level 3]
+python bench.py timm:convnext_tiny [--flat] [--opt-level 5] # original vs rewritten (vs flat): ms at batch 1/8/64, trtexec profile, cos
+python bench.py model.onnx --input image --shape 224x224x3 --dtype uint8 --flat
 ```
+
+There is no linter or build step. `jetson/` holds untested scripts, parked until there is a device: `prepare.sh` packs on the PC,
+`build.py` builds on the Jetson.
+
+## Architecture
+
+`rewrite(model, io, conv, skip, flat)` in `channellast/rewrite.py` runs these steps:
+
+1. **`core.Ctx`** runs ONNX shape inference (data_prop) and holds the graph facts: shapes, constants, producer and consumer maps. It
+   also holds what is being built: the new nodes, `phys[(tensor, L)]` (physical name of a logical tensor in layout L: 0 = original,
+   1 = channels-last), the stats, and `fused` (original nodes a lowering already absorbed).
+2. **`classify`** gives each node a kind and joins tensors into components with union-find:
+   - `const`.
+   - `lower`: some group's `Lower.can` accepts it. Its data in and out join one component.
+   - `transpose`: cuts a component.
+   - `flex` / `sink`: decided by `flex.kind`. Layout-free ops join their feature-map operands.
+   - `opaque`: needs the original layout.
+3. **`choose`** labels every component all-original or all-channels-last. It flips greedily to minimise the transpose bytes coming
+   from graph I/O, opaque ops and the graph's own Transposes (those cost 0 if they become identity).
+4. **Emit**, in node order:
+   - Lowered nodes call `handler.emit`.
+   - Existing Transposes are recomputed, and aliased away when they become identity.
+   - Flex nodes go through `flex.emit`, which remaps axis attributes, axes inputs and per-axis vectors.
+   - Opaque nodes are copied.
+   - `ctx.get(t, L)` inserts a Transpose (or permutes a constant) on demand.
+   - Shapes of new channels-last outputs are recorded as value_info, because plugin outputs are opaque to shape inference.
+5. **`finish`** runs dead-code elimination, permutes the I/O dims when `io="nhwc"`, and adds the `nhwc` opset import if plugins were used.
+6. **`flatten.flatten`** (only with `flat=True`) runs every last-axis-only op of a channels-last region on 2D `[N*spatial, C]`: elementwise,
+   Q/DQ, LayerNorm, Softmax, last-axis Reduce, MatMul by a 2D weight, and the dwconv plugin (via its `fd/fh/fw` attributes). A Reshape goes
+   in where a region starts and out where an op needs the spatial axes. It needs static spatial dims.
+
+Op groups (`conv`, `pool`, `norm`, `space`, `sample`) each expose `OPS = {op_type: Lower(can, emit, data_in, data_out, fixed)}`. Plugins
+(`dwconv`, `pool`, `grid_sample`, `roi_align`) live in the same file as their lowering:
+- `@trtp.register` gives the output shape.
+- `@trtp.autotune` gives the types, formats and tactics.
+- `@trtp.aot_impl` returns the PTX from `plugin.ptx(CUDA_SOURCE, **defines)`, with constants baked in as `#define`s, plus the launch
+  grid and SymInt extra args.
+
+The ONNX node is created by `plugin.node` (domain `nhwc`, `plugin_namespace`, `aot=1`). Importing `channellast.conv/pool/sample`
+registers the plugins: `engine.py` does it, and so must any builder of such an ONNX.
+
+INT8 in `conv.py`:
+- A per-tensor Q/DQ in front of Slice/Concat lowerings is re-applied after them.
+- When act scale x weight scale falls in the FP16 subnormal range, the weight scales get a 2^n shift.
+- `dwconv` reads INT8 when its input is a symmetric per-tensor Q/DQ (the scale is folded into the weights).
+- `dwconv` writes INT8 when its only consumer is such a Q. That Q goes into `ctx.fused` and is not emitted.
 
 ## Rules
 
-- One file per op group in `nhwcops/` (conv, pool, norm, space, sample); a group exposes `OPS = {op_type: Lower(can, emit)}`. Write
-  lowerings once for rank 3-5 (`core.perm(r)`, `core.ax(a, r)`), plugins as 3D kernels with unit leading dims for 1D / 2D. Layout-free
-  ops live in `flex.py`, the layout choice in `rewrite.py`, graph helpers in `core.py`, NVRTC/plugin plumbing in `plugin.py`.
-- Prefer a standard-op lowering; a plugin only when no standard-op form exists or it is clearly slower.
-- Every new lowering gets a test in `tests/test_ops.py` against onnxruntime FP32 (onnxruntime with its graph optimizations is fine here:
-  the reference is the original graph, not a Q/DQ fusion).
+- One file per op group in `channellast/`. Write lowerings once for rank 3-5 (`core.perm(r)`, `core.ax(a, r)`). Write plugins as 3D
+  kernels with unit leading dims for 1D / 2D.
+- Prefer a standard-op lowering. Use a plugin only when no standard-op form exists or it is clearly slower.
+- Every new lowering gets a test in `tests/test_ops.py` against onnxruntime FP32 (`tests/util.py: check/run`, NHWC I/O by default).
+  onnxruntime with its graph optimizations is fine as the reference here, because the reference is the original graph, not a Q/DQ fusion.
 - Always check outputs (cos) after building an engine: TensorRT has built wrong engines on some opt levels / tiling settings.
-- Outputs (exported ONNX, engines, profiles) go to `cache/` (git-ignored).
+- Timing on this laptop GPU drifts with clocks: compare variants in the same run (`bench.py` does), and use trtexec per-kernel profiles
+  for single layers.
+- Outputs (exported ONNX, engines, profiles, scratch scripts) go to `cache/` (git-ignored).
 
 ## Lessons
 
-- tensorrt.plugin `aot_impl` needs full type hints including the return annotation; ShapeExpr arithmetic needs the ShapeExpr on the left.
+- tensorrt.plugin `aot_impl` needs full type hints, including the return annotation.
+- ShapeExpr arithmetic needs the ShapeExpr on the left: use `plugin.mul` / `plugin.cdiv`.
+- NVRTC has no `INFINITY` and no `sizeof` in `#if`: pass types and vector types in as defines.
 - A custom ONNX domain (`nhwc`) with `plugin_namespace` + `aot=1` attributes is picked up by the TensorRT ONNX parser.
-- Layout choice is per component and weighted by tensor size: an all-conv net (ResNet, MobileNet) is left untouched because TensorRT
-  already runs it channels-last internally; the gain is only where NCHW ops meet last-axis ops.
-- Tensor formats show in the engine inspector only with an execution context attached (`inspector.execution_context = ctx`); without
-  it every format reads "not available due to dynamic shapes".
+- trtexec cannot build such an ONNX, because the plugins are registered from Python. The built engine runs anywhere without them.
+- Layout choice is per component and weighted by tensor size. An all-conv net (ResNet, MobileNet) is left untouched, because TensorRT
+  already runs it channels-last internally. The gain is only where NCHW ops meet last-axis ops.
+- Tensor formats show in the engine inspector only with an execution context attached (`inspector.execution_context = ctx`). Without it,
+  every format reads "not available due to dynamic shapes".
 - TensorRT's vectorized formats (NHWC8, CHW32...) take dim 1 as the channel axis whatever the graph means: on an NHWC tensor that is H.
-  2D tensors are always LINEAR.
+  2D tensors are always LINEAR. This is why opt level 5 put reformats around the LINEAR-only plugins, and why `--flat` fixes it.
+- TensorRT does not fuse Q/DQ across a plugin boundary: each Q or DQ next to a plugin is its own kernel (~0.35 ms at ConvNeXt stage-1
+  size). Fold them into the plugin instead.
+- The dwconv kernel is not bandwidth-bound at ConvNeXt sizes: INT8 input or output does not make the kernel itself faster.

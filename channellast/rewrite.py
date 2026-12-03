@@ -6,6 +6,7 @@ from onnx import helper
 
 from . import conv, flex, norm, pool, sample, space
 from .core import Ctx, compose, perm, pinv
+from .flatten import flatten
 
 LOWER = {**conv.OPS, **pool.OPS, **norm.OPS, **space.OPS, **sample.OPS}
 
@@ -117,9 +118,8 @@ def copy(ctx, n):
 
 def rewrite(model, io="keep", conv="keep", skip=(), flat=False):
     """ONNX model -> (NHWC-rewritten model, stats). io: 'keep' (graph inputs/outputs as they were) or 'nhwc' (rank-4 inputs/outputs
-    channels-last); conv: 'keep' (dense convs left to TensorRT) or 'im2col'; skip: op types never lowered; flat: plugins with fixed H, W
-    take [N*H*W, C] (2D tensors are LINEAR-only, so TensorRT cannot put NHWC8 next to them: removes the reformats opt level 5
-    adds around plugins, but Myelin then converts inside its own kernels; 4% slower at opt level 3, so off by default)."""
+    channels-last); conv: 'keep' (dense convs left to TensorRT) or 'im2col'; skip: op types never lowered; flat: the channels-last region
+    on [N*spatial, C] tensors where the spatial dims are fixed (flatten.py, for opt level 5)."""
     ctx = Ctx(model, io, conv, flat)
     kinds, uf = classify(ctx, skip)
     layout = choose(ctx, kinds, uf)
@@ -130,7 +130,12 @@ def rewrite(model, io="keep", conv="keep", skip=(), flat=False):
         if id(n) in ctx.fused:
             continue
         if k[0] == "lower" and layout(n.output[k[1].data_out[0]]) == 1:
+            before = set(ctx.phys)
             k[1].emit(ctx, n)
+            for t, L in set(ctx.phys) - before:  # shapes of the new channels-last outputs (plugin outputs are opaque to shape inference)
+                if L == 1 and ctx.shape(t) is not None and ctx.elem(t):
+                    s = ctx.shape(t)
+                    ctx.new_vi.append(helper.make_tensor_value_info(ctx.phys[(t, 1)], ctx.elem(t), [s[i] for i in perm(len(s))]))
             ctx.stats[f"{n.op_type} -> NHWC"] += 1
         elif k[0] == "transpose":
             a = 1 if (n.input[0], 1) in ctx.phys and is_ident(t_perm(tuple(ctx.attr(n, "perm")), 1, layout(n.output[0]))) \
@@ -161,7 +166,10 @@ def rewrite(model, io="keep", conv="keep", skip=(), flat=False):
             else:
                 r = ctx.rank(t)
                 ctx.add("Transpose", [ctx.phys[(t, 1 - L)]], outputs=[t], perm=list(perm(r) if L else pinv(r)))
-    return finish(ctx), dict(ctx.stats)
+    out = finish(ctx)
+    if flat:
+        out = flatten(out, {v for (t, L), v in ctx.phys.items() if L == 1}, ctx.stats)
+    return out, dict(ctx.stats)
 
 
 def finish(ctx):
@@ -191,11 +199,12 @@ def finish(ctx):
             del v2.type.tensor_type.shape.dim[:]
             v2.type.tensor_type.shape.dim.extend([d[i] for i in perm(len(d))])
         outputs.append(v2)
-    ng = helper.make_graph(keep, g.name, inputs, outputs, inits)
+    made = {o for n in keep for o in n.output}
+    ng = helper.make_graph(keep, g.name, inputs, outputs, inits, value_info=[v for v in ctx.new_vi if v.name in made])
     ops = [o for o in m.opset_import if o.domain != "nhwc"]
     if ctx.uses_plugins:
         ops.append(helper.make_opsetid("nhwc", 1))
-    out = helper.make_model(ng, opset_imports=ops, ir_version=m.ir_version, producer_name="nhwcops")
+    out = helper.make_model(ng, opset_imports=ops, ir_version=m.ir_version, producer_name="channellast")
     for p in m.metadata_props:
         out.metadata_props.add(key=p.key, value=p.value)
     ctx.stats["transposes before"] = sum(n.op_type == "Transpose" for n in g.node)

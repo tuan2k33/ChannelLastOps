@@ -2,9 +2,9 @@
 import numpy as np, onnx, onnxruntime as ort
 from onnx import TensorProto as TP, helper as h, numpy_helper as nh
 
-from nhwcops import rewrite
-from nhwcops.core import RANKS, perm, pinv
-from nhwcops.engine import Engine, build
+from channellast import rewrite
+from channellast.core import RANKS, perm, pinv
+from channellast.engine import Engine, build
 
 rng = np.random.default_rng(0)
 
