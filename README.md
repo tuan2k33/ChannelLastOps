@@ -1,0 +1,79 @@
+# TensorRT-nhwcOps
+
+ONNX fixes Conv, pooling, BatchNorm/InstanceNorm/GroupNorm, DepthToSpace/SpaceToDepth, GridSample and RoiAlign to NCHW. TensorRT runs
+them channels-last inside anyway, but when such an op sits next to a last-axis op (LayerNorm over channels, a Linear as MatMul, softmax
+over channels) the graph carries a Transpose on each side, and TensorRT does not remove them: ConvNeXt-T spends about a quarter of its
+time moving data around its 18 depthwise convs.
+
+`nhwcops` rewrites the ONNX graph so those ops run on NHWC tensors:
+
+- **standard ONNX ops** wherever an equivalent exists (1x1 and patchify convs as MatMul, pools with kernel == stride as Reshape + Reduce,
+  norms as Reduce/Mul/Add over the last axis, DepthToSpace as inner-axis Reshape/Transpose);
+- **NHWC CUDA kernels** as TensorRT AOT Python plugins only where no standard form exists (depthwise conv, overlapping pools,
+  GridSample, RoiAlign). The PTX is stored inside the engine: the engine runs on plain TensorRT (`trtexec`, C++), no `.so` to ship.
+
+Layout is chosen per connected region of the graph to minimise the bytes moved by transposes, so all-conv networks (ResNet, MobileNet)
+are left exactly as they are, and ConvNeXt-like ones go NHWC end to end.
+
+## Use
+
+```bash
+python convert.py model.onnx model.nhwc.onnx                       # rewritten ONNX (needs this package to build)
+python convert.py model.onnx model.nhwc.onnx --engine model.engine --shapes x:1x3x224x224,8x3x224x224,64x3x224x224
+trtexec --loadEngine=model.engine                                   # no plugin library needed at run time
+```
+
+```python
+import onnx
+from nhwcops import rewrite
+model, stats = rewrite(onnx.load("model.onnx"), io="keep", conv="keep")
+```
+
+Engines are tied to the GPU and TensorRT version: on a Jetson, run `convert.py` on the Jetson (NVRTC compiles for the GPU it runs on;
+`NHWCOPS_ARCH=87` forces an architecture).
+
+## Ops
+
+| Group (file) | Op | NHWC form |
+|---|---|---|
+| conv | Conv 1x1 (any stride) | [strided Slice] + MatMul |
+| conv | Conv kernel == stride, no pad (patchify, downsample) | k*k strided Slices + Concat + MatMul; a per-tensor Q/DQ in front is moved after the Concat so the MatMul stays INT8 |
+| conv | Conv depthwise (any kernel, stride, pads, dilation) | plugin `nhwc::dwconv` |
+| conv | other group-1 Conv | left to TensorRT, or im2col (Pad + Slices + Concat + MatMul) with `--conv im2col` |
+| conv | ConvTranspose kernel == stride | MatMul + pixel shuffle |
+| pool | GlobalAveragePool / GlobalMaxPool | ReduceMean / ReduceMax over H, W |
+| pool | Max/AveragePool kernel == stride, no pad | crop + Reshape + ReduceMax / ReduceMean |
+| pool | other Max/AveragePool (pads, overlap, dilation, ceil_mode, count_include_pad) | plugin `nhwc::pool2d` |
+| norm | BatchNormalization (inference) | Mul + Add |
+| norm | InstanceNormalization, GroupNormalization (opset 18 and 21) | Reduce / Sub / Mul / Div over the last axes |
+| space | DepthToSpace (DCR, CRD), SpaceToDepth | Reshape + inner-axis Transpose + Reshape |
+| sample | GridSample 2D (linear / nearest; zeros / border / reflection) | plugin `nhwc::grid_sample` |
+| sample | RoiAlign (avg / max, half_pixel / output_half_pixel) | plugin `nhwc::roi_align` |
+
+Layout-free ops follow their inputs with axes remapped: elementwise (with constant or scalar broadcast operands), Q/DQ, Concat, Split,
+Slice, Pad, Resize, Reduce*, ArgMax/Min, Softmax, Expand, Tile, Shape (re-gathered to logical order). Anything else (Reshape, MatMul on
+4D, LayerNormalization over the last axis...) keeps the original layout, with a Transpose in front only if the cost model wants one.
+Not handled: LRN, LpPool, Col2Im, DeformConv, 1D/3D convs and pools, GridSample cubic.
+
+## Results (RTX 3050 Ti Laptop, TensorRT 11.5, opt level 3, GPU time per batch)
+
+| Model | Graph | batch 1 / 8 / 64 (ms) | transposes + reformats at 64 | cos vs original |
+|---|---|---|---|---|
+| timm ConvNeXt-T, FP16, 224 | original | 3.36 / 9.66 / 69.24 | 16.6 ms | |
+| | nhwcops | **2.65 / 8.28 / 60.51** | 0.2 ms | 0.99999 |
+| DINOv3 ConvNeXt-T INT8 Q/DQ (ModelTemplate Classifier, uint8 NHWC image in) | original | 3.00 / 7.60 / 49.85 | 15.0 ms | |
+| | nhwcops | **1.95 / 5.85 / 39.47** | 0 ms | 0.99945 |
+
+Opt level 5 is worse for the rewritten graph (INT8 row: 55.4 ms vs 45.1 ms original): TensorRT then picks a non-linear format between
+its Myelin regions and inserts a Reformat before every plugin (plugins take LINEAR only), 8 ms in total. Build at opt level 3 (default).
+
+ResNet18 and MobileNetV3-Small come out unchanged (0 plugins, 0 transposes). `python bench.py ...` reproduces a row.
+
+## Tests
+
+`python -m pytest -q tests`: every lowering against onnxruntime (FP32 tight, FP16 loose) with NHWC graph I/O, plus ConvNeXt-atto,
+ResNet18 and MobileNetV3 exported from PyTorch (random weights) rewritten with the original I/O.
+
+## AI Disclosure
+
+Written with Claude Code (Anthropic); design decisions and review by the author.

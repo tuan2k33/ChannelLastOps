@@ -1,0 +1,42 @@
+"""Shared plumbing of the NHWC plugins: CUDA source -> PTX with NVRTC (constants baked in as #defines) and the ONNX node that calls one.
+Plugins are TensorRT AOT Python plugins: the PTX is stored inside the engine, so the engine runs on plain TensorRT (trtexec, C++)
+with no .so and no Python. Python + this package are only needed while building."""
+import os
+from functools import cache
+
+import tensorrt as trt
+
+NS = "nhwc"  # plugin namespace and ONNX domain
+HEADER = "#include <cuda_fp16.h>\n#define LD(p) ((float)(p))\n"
+
+
+@cache
+def arch():
+    """compute_XY of the GPU that builds the engine (TensorRT engines are tied to it anyway); NHWCOPS_ARCH=87 overrides."""
+    if os.environ.get("NHWCOPS_ARCH"):
+        return f"compute_{os.environ['NHWCOPS_ARCH']}"
+    from cuda.core import Device
+    return "compute_" + "".join(map(str, Device().compute_capability))
+
+
+@cache
+def ptx(src, **defines):
+    from cuda.core import Program, ProgramOptions
+    head = "".join(f"#define {k} {v}\n" for k, v in defines.items())
+    opts = ProgramOptions(arch=arch(), std="c++17", include_path=["/usr/local/cuda/include"])
+    return Program(head + HEADER + src, "c++", opts).compile("ptx").code
+
+
+def ctype(dt):
+    return {trt.float16: "__half", trt.float32: "float"}[dt]
+
+
+def const(e):
+    """Value of a ShapeExpr that must be known at build time (channels, kernel sizes)."""
+    return int(e) if not hasattr(e, "is_constant") else e.constant_value()
+
+
+def node(ctx, op, inputs, outputs, **attrs):
+    """ONNX node of plugin `op` (domain nhwc, AOT)."""
+    ctx.uses_plugins = True
+    return ctx.add(op, inputs, outputs=outputs, domain=NS, plugin_namespace=NS, aot=1, **attrs)
