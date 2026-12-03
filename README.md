@@ -64,8 +64,11 @@ Not handled: LRN, LpPool, Col2Im, DeformConv, 1D/3D convs and pools, GridSample 
 | DINOv3 ConvNeXt-T INT8 Q/DQ (ModelTemplate Classifier, uint8 NHWC image in) | original | 3.00 / 7.60 / 49.85 | 15.0 ms | |
 | | nhwcops | **1.95 / 5.85 / 39.47** | 0 ms | 0.99945 |
 
-Opt level 5 is worse for the rewritten graph (INT8 row: 55.4 ms vs 45.1 ms original): TensorRT then picks a non-linear format between
-its Myelin regions and inserts a Reformat before every plugin (plugins take LINEAR only), 8 ms in total. Build at opt level 3 (default).
+Build at opt level 3 (default): 0 transposes and 0 reformats in the engine. At opt level 5 TensorRT stores Myelin's 4D tensors as
+NHWC8, which for an [N, H, W, C] tensor treats H as the channel axis, and puts a Reformat on each side of every plugin (plugins are
+LINEAR only): 55.4 vs 45.1 ms for the original. `--flat` hands the plugins [N*H*W, C] tensors (2D tensors can only be LINEAR) and removes
+36 of the 38 reformats, but Myelin then does the same conversion inside its own kernels (47.2 vs 44.4 ms); TensorRT has no API to pick
+Myelin's internal formats. At opt level 3 `--flat` costs ~4%, hence off by default.
 
 ResNet18 and MobileNetV3-Small come out unchanged (0 plugins, 0 transposes). `python bench.py ...` reproduces a row.
 

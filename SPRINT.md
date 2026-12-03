@@ -5,8 +5,9 @@
   Next command: `python bench.py <onnx> ...` on more models.
 
 ## Next
-- Opt level 5 regression (INT8 ConvNeXt 55.4 vs 39.5 ms at o3): non-LINEAR formats between Myelin regions -> Reformat before each
-  plugin. Try advertising the formats TensorRT picks (autotune with HWC8 / CHW32?) or find which format it is (engine inspector).
+- Opt level 5: Myelin picks NHWC8 (H as channel) for its 4D tensors; `--flat` removes the reformats around plugins but Myelin converts
+  inside its kernels (47.2 vs 44.4 ms original). Idea left: flatten the whole NHWC region to [N*H*W, C] (LN, MatMul, Add, GELU are
+  happy in 2D; only plugins / patchify need H, W), so no 4D tensor is left for Myelin to vectorize.
 - dwconv kernel: vectorize (half2 / 8-byte loads), shared-memory input tile; ncu profile first. It now takes the depthwise time TensorRT took.
 - Q/DQ: let dwconv read int8 / write int8 (fuse the Q after it), the ModelTemplate dwln idea without the LayerNorm.
 - Myelin INT8 GEMM FP16-subnormal scale product (act x weight scale < 6e-5) on lowered MatMuls: port `unsubnormal` from ModelTemplate if a model hits it.

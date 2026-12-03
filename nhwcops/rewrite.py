@@ -109,10 +109,12 @@ def copy(ctx, n):
     ctx.nodes.append(new)
 
 
-def rewrite(model, io="keep", conv="keep", skip=()):
+def rewrite(model, io="keep", conv="keep", skip=(), flat=False):
     """ONNX model -> (NHWC-rewritten model, stats). io: 'keep' (graph inputs/outputs as they were) or 'nhwc' (rank-4 inputs/outputs
-    channels-last); conv: 'keep' (dense convs left to TensorRT) or 'im2col'; skip: op types never lowered."""
-    ctx = Ctx(model, io, conv)
+    channels-last); conv: 'keep' (dense convs left to TensorRT) or 'im2col'; skip: op types never lowered; flat: plugins with fixed H, W
+    take [N*H*W, C] (2D tensors are LINEAR-only, so TensorRT cannot put NHWC8 next to them: removes the reformats opt level 5
+    adds around plugins, but Myelin then converts inside its own kernels; 4% slower at opt level 3, so off by default)."""
+    ctx = Ctx(model, io, conv, flat)
     kinds, uf = classify(ctx, skip)
     layout = choose(ctx, kinds, uf)
     for t in ctx.graph_in:

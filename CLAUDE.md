@@ -35,3 +35,7 @@ python bench.py timm:convnext_tiny            # original vs rewritten: ms at bat
 - A custom ONNX domain (`nhwc`) with `plugin_namespace` + `aot=1` attributes is picked up by the TensorRT ONNX parser.
 - Layout choice is per component and weighted by tensor size: an all-conv net (ResNet, MobileNet) is left untouched because TensorRT
   already runs it channels-last internally; the gain is only where NCHW ops meet last-axis ops.
+- Tensor formats show in the engine inspector only with an execution context attached (`inspector.execution_context = ctx`); without
+  it every format reads "not available due to dynamic shapes".
+- TensorRT's vectorized formats (NHWC8, CHW32...) take dim 1 as the channel axis whatever the graph means: on an NHWC tensor that is H.
+  2D tensors are always LINEAR.

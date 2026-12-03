@@ -30,10 +30,10 @@ def half(m):
     return m
 
 
-def run(m, feeds, io="nhwc", conv="keep", fp16=False, expect=None, plugins=None):
+def run(m, feeds, io="nhwc", conv="keep", fp16=False, expect=None, plugins=None, flat=False):
     """Returns (max abs error vs onnxruntime FP32, max |ref|, stats)."""
     ref = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feeds)
-    m2, st = rewrite(half(m) if fp16 else m, io=io, conv=conv)
+    m2, st = rewrite(half(m) if fp16 else m, io=io, conv=conv, flat=flat)
     if expect:
         for k in expect:
             assert st.get(f"{k} -> NHWC", 0) > 0, f"{k} not lowered: {st}"

@@ -21,9 +21,10 @@ def test_conv_matmul(k, s, p, d):
     check(conv_model(k, s, p, d), {"x": randn(N, C, H, W)}, expect=["Conv"], plugins=0, tol=1e-3)
 
 
+@pytest.mark.parametrize("flat", [False, True])
 @pytest.mark.parametrize("k,s,p,d", [(7, 1, (3,) * 4, 1), (3, 2, (1,) * 4, 1), (3, 1, (2,) * 4, 2), (5, 1, (1, 2, 3, 0), 1), (3, 1, (0,) * 4, 1)])
-def test_conv_depthwise(k, s, p, d):
-    check(conv_model(k, s, p, d, group=C), {"x": randn(N, C, H, W)}, expect=["Conv"], plugins=1)
+def test_conv_depthwise(k, s, p, d, flat):
+    check(conv_model(k, s, p, d, group=C), {"x": randn(N, C, H, W)}, expect=["Conv"], plugins=1, flat=flat)
 
 
 def test_conv_im2col():

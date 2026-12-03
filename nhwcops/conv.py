@@ -126,8 +126,18 @@ def emit(ctx, n):
         wf = ctx.float_weight(a["w"])[:, 0].transpose(1, 2, 0)  # [kh, kw, C]
         b = ctx.const(n.input[2]).astype(np.float32) if len(n.input) > 2 and n.input[2] else np.zeros(a["co"], np.float32)
         pt, pl, pb, pr = a["p"]
-        plugin.node(ctx, "dwconv", [ctx.get(n.input[0], 1), ctx.init(wf.astype(np.float32), n.input[1]), ctx.init(b, "bias")], [out],
-                    kh=kh, kw=kw, sh=sh, sw=sw, pt=pt, pl=pl, pb=pb, pr=pr, dh=a["d"][0], dw=a["d"][1])
+        dh, dw = a["d"]
+        x = ctx.get(n.input[0], 1)
+        s = ctx.shape(n.input[0]) or [None] * 4
+        H, W, C = s[2], s[3], a["co"]
+        flat = bool(H and W) and ctx.flat
+        if flat:  # [N*H*W, C] at the plugin: a 2D tensor can only be LINEAR, so TensorRT cannot put NHWC8 / CHW32 next to it
+            x = ctx.add("Reshape", [x, ctx.i64([-1, C])])
+            oh, ow = (H + pt + pb - dh * (kh - 1) - 1) // sh + 1, (W + pl + pr - dw * (kw - 1) - 1) // sw + 1
+        y = plugin.node(ctx, "dwconv", [x, ctx.init(wf.astype(np.float32), n.input[1]), ctx.init(b, "bias")], [ctx.fresh("dw") if flat else out],
+                        kh=kh, kw=kw, sh=sh, sw=sw, pt=pt, pl=pl, pb=pb, pr=pr, dh=dh, dw=dw, fh=H if flat else 0, fw=W if flat else 0)
+        if flat:
+            ctx.add("Reshape", [y, ctx.i64([-1, oh, ow, C])], outputs=[out])
         return
     _bias(ctx, n, y, out)
 
@@ -219,30 +229,45 @@ extern "C" __global__ void __launch_bounds__(256) dwconv(const T* __restrict__ x
 """
 
 
-def _out_hw(x, kh, kw, sh, sw, pt, pl, pb, pr, dh, dw):
-    oh = (x.shape_expr[1] + (pt + pb - dh * (kh - 1) - 1)) // sh + 1
-    ow = (x.shape_expr[2] + (pl + pr - dw * (kw - 1) - 1)) // sw + 1
-    return oh, ow
+def _dims(x, fh, fw):
+    """(N, H, W, C) of the input: 4D NHWC, or 2D [N*H*W, C] with H, W fixed (fh, fw)."""
+    s = x.shape_expr
+    return (s[0], s[1], s[2], s[3]) if not fh else (s[0] // (fh * fw), fh, fw, s[1])
+
+
+def _out_hw(H, W, kh, kw, sh, sw, pt, pl, pb, pr, dh, dw):
+    o = lambda size, k, s, p0, p1, d: (size + (p0 + p1 - d * (k - 1) - 1)) // s + 1
+    return o(H, kh, sh, pt, pb, dh), o(W, kw, sw, pl, pr, dw)
 
 
 @trtp.register("nhwc::dwconv")
 def dwconv_desc(x: trtp.TensorDesc, w: trtp.TensorDesc, b: trtp.TensorDesc, kh: int, kw: int, sh: int, sw: int, pt: int, pl: int, pb: int, pr: int,
-                dh: int, dw: int) -> trtp.TensorDesc:
-    oh, ow = _out_hw(x, kh, kw, sh, sw, pt, pl, pb, pr, dh, dw)
-    return trtp.from_shape_expr((x.shape_expr[0], oh, ow, x.shape_expr[3]), x.dtype)
+                dh: int, dw: int, fh: int, fw: int) -> trtp.TensorDesc:
+    N, H, W, C = _dims(x, fh, fw)
+    if fh:
+        oh, ow = _out_hw(fh, fw, kh, kw, sh, sw, pt, pl, pb, pr, dh, dw)
+        return trtp.from_shape_expr((N * (oh * ow), C), x.dtype)
+    oh, ow = _out_hw(H, W, kh, kw, sh, sw, pt, pl, pb, pr, dh, dw)
+    return trtp.from_shape_expr((N, oh, ow, C), x.dtype)
 
 
 @trtp.aot_impl("nhwc::dwconv")
 def dwconv_aot(x: trtp.TensorDesc, w: trtp.TensorDesc, b: trtp.TensorDesc, kh: int, kw: int, sh: int, sw: int, pt: int, pl: int, pb: int, pr: int,
-               dh: int, dw: int, outputs: Tuple[trtp.TensorDesc], tactic: int
+               dh: int, dw: int, fh: int, fw: int, outputs: Tuple[trtp.TensorDesc], tactic: int
                ) -> Tuple[Union[str, bytes], Union[str, bytes], trtp.KernelLaunchParams, trtp.SymExprs]:
-    C, TW = plugin.const(x.shape_expr[3]), 4
+    N, H, W, C = _dims(x, fh, fw)
+    C, TW = plugin.const(C), 4
     code = plugin.ptx(CUDA, T=plugin.ctype(x.dtype), C=C, KH=kh, KW=kw, SH=sh, SW=sw, PT=pt, PL=pl, DH=dh, DW=dw, TW=TW)
-    oh, ow = _out_hw(x, kh, kw, sh, sw, pt, pl, pb, pr, dh, dw)
+    if fh:
+        oh, ow = _out_hw(fh, fw, kh, kw, sh, sw, pt, pl, pb, pr, dh, dw)
+        grid = N * (oh * -(-ow // TW) * C)
+    else:
+        oh, ow = _out_hw(H, W, kh, kw, sh, sw, pt, pl, pb, pr, dh, dw)
+        grid = N * oh * trtp.cdiv(ow, TW) * C
     p = trtp.KernelLaunchParams()
-    p.grid_x = trtp.cdiv(x.shape_expr[0] * oh * trtp.cdiv(ow, TW) * C, 256)
+    p.grid_x = trtp.cdiv(grid, 256)
     p.block_x = 256
     e = trtp.SymIntExprs(5)
-    for i, v in enumerate((x.shape_expr[0], x.shape_expr[1], x.shape_expr[2], oh, ow)):
+    for i, v in enumerate((N, H, W, oh, ow)):
         e[i] = trtp.SymInt32(v)
     return "dwconv", code, p, e

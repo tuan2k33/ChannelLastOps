@@ -17,11 +17,12 @@ def main():
     ap.add_argument("--io", default="keep", choices=["keep", "nhwc"], help="nhwc: rank-4 graph inputs/outputs become channels-last too")
     ap.add_argument("--conv", default="keep", choices=["keep", "im2col"], help="im2col: dense overlapping convs as Slices + MatMul")
     ap.add_argument("--skip", default="", help="op types never lowered, comma separated")
+    ap.add_argument("--flat", action="store_true", help="plugins on [N*H*W, C] when H, W are fixed (only helps at opt level 5)")
     ap.add_argument("--engine")
     ap.add_argument("--shapes", help="input:min,opt,max  (each NxCxHxW-style, x-separated); several inputs with ';'")
     ap.add_argument("--opt-level", type=int, default=3)
     a = ap.parse_args()
-    m, st = rewrite(onnx.load(a.src), io=a.io, conv=a.conv, skip=tuple(s for s in a.skip.split(",") if s))
+    m, st = rewrite(onnx.load(a.src), io=a.io, conv=a.conv, skip=tuple(s for s in a.skip.split(",") if s), flat=a.flat)
     onnx.save(m, a.dst)
     print(a.dst, st)
     if a.engine:
