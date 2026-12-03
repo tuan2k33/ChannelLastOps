@@ -34,26 +34,40 @@ Engines are tied to the GPU and TensorRT version: on a Jetson, run `convert.py` 
 
 ## Ops
 
-| Group (file) | Op | NHWC form |
+Feature maps of rank 3-5 ([N, C, L], [N, C, H, W], [N, C, D, H, W]) go channels-last ([N, *spatial, C]); every lowering is written
+once for 1D / 2D / 3D, and the plugins are 3D kernels where 1D / 2D run with unit leading dimensions (compile-time constants, no cost).
+
+| Group (file) | Op | Channels-last form |
 |---|---|---|
 | conv | Conv 1x1 (any stride) | [strided Slice] + MatMul |
-| conv | Conv kernel == stride, no pad (patchify, downsample) | k*k strided Slices + Concat + MatMul; a per-tensor Q/DQ in front is moved after the Concat so the MatMul stays INT8 |
+| conv | Conv kernel == stride, no pad (patchify, downsample) | strided Slices + Concat + MatMul |
 | conv | Conv depthwise (any kernel, stride, pads, dilation) | plugin `nhwc::dwconv` |
 | conv | other group-1 Conv | left to TensorRT, or im2col (Pad + Slices + Concat + MatMul) with `--conv im2col` |
 | conv | ConvTranspose kernel == stride | MatMul + pixel shuffle |
-| pool | GlobalAveragePool / GlobalMaxPool | ReduceMean / ReduceMax over H, W |
+| pool | GlobalAveragePool / GlobalMaxPool | ReduceMean / ReduceMax over the spatial axes |
 | pool | Max/AveragePool kernel == stride, no pad | crop + Reshape + ReduceMax / ReduceMean |
-| pool | other Max/AveragePool (pads, overlap, dilation, ceil_mode, count_include_pad) | plugin `nhwc::pool2d` |
+| pool | other Max/AveragePool (pads, overlap, dilation, ceil_mode, count_include_pad) | plugin `nhwc::pool` |
 | norm | BatchNormalization (inference) | Mul + Add |
 | norm | InstanceNormalization, GroupNormalization (opset 18 and 21) | Reduce / Sub / Mul / Div over the last axes |
-| space | DepthToSpace (DCR, CRD), SpaceToDepth | Reshape + inner-axis Transpose + Reshape |
+| space | DepthToSpace (DCR, CRD), SpaceToDepth (4D only, as in ONNX) | Reshape + inner-axis Transpose + Reshape |
 | sample | GridSample 2D (linear / nearest; zeros / border / reflection) | plugin `nhwc::grid_sample` |
 | sample | RoiAlign (avg / max, half_pixel / output_half_pixel) | plugin `nhwc::roi_align` |
 
 Layout-free ops follow their inputs with axes remapped: elementwise (with constant or scalar broadcast operands), Q/DQ, Concat, Split,
 Slice, Pad, Resize, Reduce*, ArgMax/Min, Softmax, Expand, Tile, Shape (re-gathered to logical order). Anything else (Reshape, MatMul on
-4D, LayerNormalization over the last axis...) keeps the original layout, with a Transpose in front only if the cost model wants one.
-Not handled: LRN, LpPool, Col2Im, DeformConv, 1D/3D convs and pools, GridSample cubic.
+feature maps, LayerNormalization over the last axis...) keeps the original layout, with a Transpose in front only if the cost model
+wants one. Not handled: LRN, LpPool, Col2Im, DeformConv, GridSample cubic / 3D.
+
+### Q/DQ (INT8) graphs
+
+- Per-tensor activation Q/DQ is layout-free; per-channel Q/DQ gets its axis remapped; per-channel weight scales follow the weight
+  (Conv axis 0 -> MatMul axis 1; ConvTranspose scales repeated per kernel tap).
+- A per-tensor Q/DQ in front of a lowering that moves data (strided Slice of a 1x1 stride-s conv, patchify / im2col Slices + Concat)
+  is re-applied after the data movement, so TensorRT still sees DequantizeLinear -> MatMul and runs the GEMM in INT8.
+- A conv lowered to MatMul leaves TensorRT's Cask convs (scales multiplied in FP32) for Myelin GEMMs, which multiply act scale x weight
+  scale in FP16. When that product falls below the FP16 normal range (6.1e-5) the weight scales are raised by 2^n and the output
+  multiplied by 2^-n (test: 45% error without, 0.2% with).
+- Depthwise convs become the FP16/FP32 plugin: same result as DequantizeLinear -> conv, not yet INT8 in/out.
 
 ## Results (RTX 3050 Ti Laptop, TensorRT 11.5, opt level 3, GPU time per batch)
 

@@ -11,13 +11,30 @@ from nhwcops.engine import Engine, build
 OUT = Path(__file__).resolve().parent.parent / "cache"
 
 
-def export(name, net, size=96):
+def export(name, net):
     OUT.mkdir(exist_ok=True)
     p = OUT / f"{name}.onnx"
     if not p.exists():
-        x = torch.randn(2, 3, size, size)
+        x = torch.randn(*SHAPE.get(name, (2, 3, 96, 96)))
         torch.onnx.export(net.eval(), (x,), p, input_names=["x"], output_names=["y"], dynamo=True, opset_version=20, external_data=False)
     return onnx.load(p)
+
+
+class TCN(torch.nn.Module):
+    """1D ConvNeXt-style blocks (depthwise Conv1d -> LayerNorm over channels -> MLP), as temporal models use them."""
+
+    def __init__(self, c=64, blocks=3):
+        super().__init__()
+        self.stem = torch.nn.Conv1d(3, c, 4, 4)
+        self.dw = torch.nn.ModuleList(torch.nn.Conv1d(c, c, 7, padding=3, groups=c) for _ in range(blocks))
+        self.ln = torch.nn.ModuleList(torch.nn.LayerNorm(c) for _ in range(blocks))
+        self.mlp = torch.nn.ModuleList(torch.nn.Sequential(torch.nn.Linear(c, 4 * c), torch.nn.GELU(), torch.nn.Linear(4 * c, c)) for _ in range(blocks))
+
+    def forward(self, x):
+        x = self.stem(x)
+        for dw, ln, mlp in zip(self.dw, self.ln, self.mlp):
+            x = x + mlp(ln(dw(x).transpose(1, 2))).transpose(1, 2)
+        return x.mean(2)
 
 
 def nets():
@@ -25,13 +42,17 @@ def nets():
     torch.manual_seed(0)
     return {"convnext_atto": lambda: timm.create_model("convnext_atto", pretrained=False),
             "resnet18": lambda: torchvision.models.resnet18(),
-            "mobilenetv3": lambda: torchvision.models.mobilenet_v3_small()}
+            "mobilenetv3": lambda: torchvision.models.mobilenet_v3_small(),
+            "tcn1d": lambda: TCN()}
 
 
-@pytest.mark.parametrize("name", ["convnext_atto", "resnet18", "mobilenetv3"])
+SHAPE = {"tcn1d": (2, 3, 256)}
+
+
+@pytest.mark.parametrize("name", ["convnext_atto", "resnet18", "mobilenetv3", "tcn1d"])
 def test_model(name):
     m = export(name, nets()[name]())
-    x = np.random.default_rng(0).standard_normal((2, 3, 96, 96)).astype(np.float32)
+    x = np.random.default_rng(0).standard_normal(SHAPE.get(name, (2, 3, 96, 96))).astype(np.float32)
     ref = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
     m2, st = rewrite(m)
     got = Engine(build(m2))(x)[0]
@@ -41,5 +62,7 @@ def test_model(name):
     if name == "convnext_atto":
         # 12 blocks: every depthwise is a plugin; left: the stem input (3 channels, cheaper to keep) and two [N, C, 1, 1] ones in the head
         assert st["plugin nodes"] == 12 and st["graph transposes removed"] >= 30 and st["transposes after"] <= 4, st
+    elif name == "tcn1d":
+        assert st["plugin nodes"] == 3 and st["transposes after"] <= 1, st
     else:
         assert st.get("plugin nodes", 0) == 0 and st.get("transposes after", 0) == 0, st

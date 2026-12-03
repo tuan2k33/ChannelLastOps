@@ -1,5 +1,5 @@
-"""Layout rewrite of an ONNX graph: rank-4 tensors are stored either as in the original graph ("orig", L=0) or channels-last ("nhwc", L=1:
-physical = Transpose(logical, P)). Ops ONNX fixes to NCHW (Conv, pools, norms, DepthToSpace, GridSample, RoiAlign...) are lowered to
+"""Layout rewrite of an ONNX graph: feature maps (rank 3-5: [N, C, *spatial]) are stored either as in the original graph ("orig", L=0) or
+channels-last (L=1: physical = Transpose(logical, perm(rank)) = [N, *spatial, C]). Ops ONNX fixes to NCHW (Conv, pools, norms, DepthToSpace, GridSample, RoiAlign...) are lowered to
 NHWC versions (standard ops where possible, else an NHWC plugin, see the group modules); layout-free ops (elementwise, Concat, Slice,
 Reduce, Resize, Q/DQ...) follow their inputs with axes remapped; existing Transposes are recomputed and vanish when they become identity.
 
@@ -12,14 +12,25 @@ from collections import defaultdict
 import numpy as np, onnx
 from onnx import TensorProto, helper, numpy_helper
 
-P = (0, 2, 3, 1)      # physical NHWC = Transpose(logical NCHW, P)
-PINV = (0, 3, 1, 2)   # logical = Transpose(physical, PINV); also: logical axis a sits at physical index PINV[a]
+RANKS = (3, 4, 5)     # 1D, 2D, 3D feature maps
+P = (0, 2, 3, 1)      # rank 4: physical NHWC = Transpose(logical NCHW, P)
+PINV = (0, 3, 1, 2)   # rank 4: logical = Transpose(physical, PINV)
 NP = {TensorProto.FLOAT: np.float32, TensorProto.FLOAT16: np.float16, TensorProto.DOUBLE: np.float64, TensorProto.BFLOAT16: np.float32,
       TensorProto.INT64: np.int64, TensorProto.INT32: np.int32, TensorProto.INT8: np.int8, TensorProto.UINT8: np.uint8, TensorProto.BOOL: np.bool_}
 
 
-def ax(a):
-    return PINV[a % 4]
+def perm(r):
+    """Channels-last permutation of a rank-r [N, C, *spatial] tensor."""
+    return (0,) + tuple(range(2, r)) + (1,)
+
+
+def pinv(r):
+    """Inverse of perm(r); also: logical axis a sits at physical index pinv(r)[a]."""
+    return (0, r - 1) + tuple(range(1, r - 1))
+
+
+def ax(a, r=4):
+    return pinv(r)[a % r]
 
 
 def compose(a, b):
@@ -93,6 +104,10 @@ class Ctx:
 
     def is4(self, t):
         return bool(t) and self.rank(t) == 4 and self.const(t) is None
+
+    def isL(self, t):
+        """A runtime feature map (rank 3-5) whose layout this package chooses."""
+        return bool(t) and self.rank(t) in RANKS and self.const(t) is None
 
     def numel(self, t):
         s = self.shape(t) or [1]
@@ -186,7 +201,7 @@ class Ctx:
         return name
 
     def io_layout(self, t):
-        return 1 if self.io == "nhwc" and self.rank(t) == 4 else 0
+        return 1 if self.io == "nhwc" and self.rank(t) in RANKS else 0
 
     def get(self, t, L):
         if not t:
@@ -197,46 +212,72 @@ class Ctx:
         if c is not None:
             if L == 0:
                 return t
-            name = self.init(c.transpose(P), t)
+            name = self.init(c.transpose(perm(c.ndim)), t)
         else:
             src = self.phys.get((t, 1 - L))
             assert src is not None, f"tensor {t} not produced yet"
-            name = self.add("Transpose", [src], perm=list(P if L else PINV))
+            r = self.rank(t)
+            name = self.add("Transpose", [src], perm=list(perm(r) if L else pinv(r)))
             self.stats["transposes inserted"] += 1
         self.phys[(t, L)] = name
         return name
 
-    def bcast(self, t, L, rank_out=4):
-        """Operand of an elementwise op whose rank-4 operands are in layout L: rank-4 runtime -> get; constants of rank < 4 are
-        unsqueezed to rank 4 then permuted; scalars as they are."""
+    def bcast(self, t, L, r):
+        """Operand of an elementwise op whose rank-r operands are in layout L: rank-r runtime -> get; constants of lower rank are
+        unsqueezed to rank r then permuted; scalars as they are."""
         if L == 0 or not t:
             return self.get(t, 0) if t else t
         c = self.const(t)
         if c is not None:
-            if c.ndim == 0 or c.size == 1 and c.ndim < rank_out:
+            if c.ndim == 0 or c.size == 1 and c.ndim < r:
                 return t
-            c = c.reshape((1,) * (4 - c.ndim) + c.shape)
-            return self.init(c.transpose(P), t)
-        if self.rank(t) == 4:
+            c = c.reshape((1,) * (r - c.ndim) + c.shape)
+            return self.init(c.transpose(perm(r)), t)
+        if self.rank(t) == r:
             return self.get(t, 1)
-        return self.get(t, 0)  # scalar-like runtime tensor (checked by flex_kind)
+        return self.get(t, 0)  # scalar-like runtime tensor (checked by flex.kind)
 
-    def vec4(self, t):
-        """A length-4 vector in logical axis order (sizes, scales, repeats, shape) -> physical order."""
+    def vec(self, t, r):
+        """A length-r vector in logical axis order (sizes, scales, repeats, shape) -> physical order."""
         c = self.const(t)
         if c is not None:
-            return self.init(c[list(P)], t)
-        return self.add("Gather", [self.get(t, 0), self.i64(list(P))], axis=0)
+            return self.init(c[list(perm(r))], t)
+        return self.add("Gather", [self.get(t, 0), self.i64(list(perm(r)))], axis=0)
 
-    def axes(self, t):
+    def axes(self, t, r):
         c = self.const(t)
-        return self.i64([ax(int(a)) for a in c.reshape(-1)], "axes")
+        return self.i64([ax(int(a), r) for a in c.reshape(-1)], "axes")
 
 
 class Lower:
-    """An op ONNX fixes to NCHW that this package can run NHWC. can(ctx, node) -> bool; emit(ctx, node) writes the NHWC version
-    (rank-4 data inputs `data_in` read with ctx.get(t, 1), outputs `data_out` written with ctx.out(t, 1)). Inputs in `fixed` are
-    rank-4 tensors that are not feature maps (GridSample's grid) and stay in the original layout."""
+    """An op ONNX fixes to channels-first that this package can run channels-last. can(ctx, node) -> bool; emit(ctx, node) writes the
+    channels-last version (feature-map inputs `data_in` read with ctx.get(t, 1), outputs `data_out` written with ctx.out(t, 1)).
+    Inputs in `fixed` are rank 3-5 tensors that are not feature maps (GridSample's grid) and stay in the original layout."""
 
     def __init__(self, can, emit, data_in=(0,), data_out=(0,), fixed=()):
         self.can, self.emit, self.data_in, self.data_out, self.fixed = can, emit, data_in, data_out, fixed
+
+
+def window(ctx, n, k):
+    """Strides, dilations and pads (begins, ends) of a conv / pool node with kernel k (tuple), auto_pad resolved; None when SAME_* needs
+    a spatial size that is not known."""
+    nd = len(k)
+    s = tuple(ctx.attr(n, "strides", [1] * nd))
+    d = tuple(ctx.attr(n, "dilations", [1] * nd))
+    p = list(ctx.attr(n, "pads", [0] * 2 * nd))
+    ap = ctx.attr(n, "auto_pad", b"NOTSET")
+    ap = ap.decode() if isinstance(ap, bytes) else ap
+    if ap in ("SAME_UPPER", "SAME_LOWER"):
+        shp = ctx.shape(n.input[0])
+        if shp is None or any(v is None for v in shp[2:]):
+            return None
+        b, e = [], []
+        for i, size in enumerate(shp[2:]):
+            out = -(-size // s[i])
+            tot = max(0, (out - 1) * s[i] + (k[i] - 1) * d[i] + 1 - size)
+            lo = tot // 2 if ap == "SAME_UPPER" else tot - tot // 2
+            b.append(lo); e.append(tot - lo)
+        p = b + e
+    elif ap == "VALID":
+        p = [0] * 2 * nd
+    return s, d, (tuple(p[:nd]), tuple(p[nd:]))

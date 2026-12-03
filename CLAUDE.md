@@ -21,7 +21,8 @@ python bench.py timm:convnext_tiny            # original vs rewritten: ms at bat
 
 ## Rules
 
-- One file per op group in `nhwcops/` (conv, pool, norm, space, sample); a group exposes `OPS = {op_type: Lower(can, emit)}`. Layout-free
+- One file per op group in `nhwcops/` (conv, pool, norm, space, sample); a group exposes `OPS = {op_type: Lower(can, emit)}`. Write
+  lowerings once for rank 3-5 (`core.perm(r)`, `core.ax(a, r)`), plugins as 3D kernels with unit leading dims for 1D / 2D. Layout-free
   ops live in `flex.py`, the layout choice in `rewrite.py`, graph helpers in `core.py`, NVRTC/plugin plumbing in `plugin.py`.
 - Prefer a standard-op lowering; a plugin only when no standard-op form exists or it is clearly slower.
 - Every new lowering gets a test in `tests/test_ops.py` against onnxruntime FP32 (onnxruntime with its graph optimizations is fine here:

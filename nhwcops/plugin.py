@@ -40,3 +40,19 @@ def node(ctx, op, inputs, outputs, **attrs):
     """ONNX node of plugin `op` (domain nhwc, AOT)."""
     ctx.uses_plugins = True
     return ctx.add(op, inputs, outputs=outputs, domain=NS, plugin_namespace=NS, aot=1, **attrs)
+
+
+def mul(*xs):
+    """Product of ints and ShapeExprs (ShapeExpr arithmetic needs the ShapeExpr on the left)."""
+    c, e = 1, None
+    for v in xs:
+        if isinstance(v, int):
+            c *= v
+        else:
+            e = v if e is None else e * v
+    return c if e is None else (e * c if c != 1 else e)
+
+
+def cdiv(a, b):
+    import tensorrt.plugin as trtp
+    return -(-a // b) if isinstance(a, int) else trtp.cdiv(a, b)

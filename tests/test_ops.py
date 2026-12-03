@@ -125,3 +125,76 @@ def test_roi_align(mode, ctm, sr):
 def test_conv_depthwise_odd_channels(c):
     """C not a multiple of the per-thread channel count: narrower vector loads."""
     check(conv_model(7, 1, (3,) * 4, 1, group=c, cin=c, cout=c), {"x": randn(N, c, H, W)}, expect=["Conv"], plugins=1)
+
+
+# ---- 1D / 3D: same lowerings, rank 3 [N, C, L] and rank 5 [N, C, D, H, W]
+SHAPES = {1: [N, C, 23], 3: [N, C, 5, 9, 7]}
+
+
+def nd_conv(nd, k, s=1, p=0, d=1, group=1, cout=C):
+    w = randn(cout, C // group, *([k] * nd), scale=0.3)
+    node = h.make_node("Conv", ["x", "w", "b"], ["y"], kernel_shape=[k] * nd, strides=[s] * nd, pads=[p] * 2 * nd, dilations=[d] * nd, group=group)
+    return model([node], {"x": SHAPES[nd]}, ["y"], {"w": w, "b": randn(cout)})
+
+
+@pytest.mark.parametrize("nd", [1, 3])
+@pytest.mark.parametrize("k,s,p,d,group,plugins", [(1, 1, 0, 1, 1, 0), (1, 2, 0, 1, 1, 0), (2, 2, 0, 1, 1, 0), (3, 1, 1, 1, C, 1), (3, 2, 2, 2, C, 1),
+                                                  (5, 1, 2, 1, C, 1)])
+def test_conv_nd(nd, k, s, p, d, group, plugins):
+    check(nd_conv(nd, k, s, p, d, group), {"x": randn(*SHAPES[nd])}, expect=["Conv"], plugins=plugins, tol=1e-3)
+
+
+@pytest.mark.parametrize("nd", [1, 3])
+def test_conv_nd_im2col(nd):
+    check(nd_conv(nd, 3, 1, 1, cout=8), {"x": randn(*SHAPES[nd])}, conv="im2col", expect=["Conv"], plugins=0, tol=1e-3)
+
+
+@pytest.mark.parametrize("nd", [1, 3])
+def test_conv_transpose_nd(nd):
+    m = model([h.make_node("ConvTranspose", ["x", "w", "b"], ["y"], kernel_shape=[2] * nd, strides=[2] * nd)], {"x": SHAPES[nd]}, ["y"],
+              {"w": randn(C, 8, *([2] * nd), scale=0.3), "b": randn(8)})
+    check(m, {"x": randn(*SHAPES[nd])}, expect=["ConvTranspose"], tol=1e-3)
+
+
+@pytest.mark.parametrize("nd", [1, 3])
+@pytest.mark.parametrize("op,kw,plugins", [("GlobalAveragePool", {}, 0), ("MaxPool", dict(k=2, s=2), 0), ("AveragePool", dict(k=3, s=2, p=1), 1),
+                                           ("MaxPool", dict(k=3, s=1, p=1), 1), ("AveragePool", dict(k=3, s=2, p=1, ceil=1, cip=1), 1)])
+def test_pool_nd(nd, op, kw, plugins):
+    a = {} if not kw else dict(kernel_shape=[kw["k"]] * nd, strides=[kw["s"]] * nd, pads=[kw.get("p", 0)] * 2 * nd, ceil_mode=kw.get("ceil", 0),
+                              **({"count_include_pad": kw["cip"]} if "cip" in kw else {}))
+    m = model([h.make_node(op, ["x"], ["y"], **a)], {"x": SHAPES[nd]}, ["y"])
+    check(m, {"x": randn(*SHAPES[nd])}, expect=[op], plugins=plugins)
+
+
+@pytest.mark.parametrize("nd", [1, 3])
+def test_norms_nd(nd):
+    nodes = [h.make_node("BatchNormalization", ["x", "g", "b", "m", "v"], ["y1"]), h.make_node("InstanceNormalization", ["y1", "g", "b"], ["y2"]),
+             h.make_node("GroupNormalization", ["y2", "g", "b"], ["y"], num_groups=4)]
+    m = model(nodes, {"x": SHAPES[nd]}, ["y"], {"g": randn(C), "b": randn(C), "m": randn(C), "v": np.abs(randn(C)) + 0.5}, opset=21)
+    check(m, {"x": randn(*SHAPES[nd]) + 1}, expect=["BatchNormalization", "InstanceNormalization", "GroupNormalization"], tol=1e-3, tol16=3e-2)
+
+
+# ---- Q/DQ
+def _qconv(k, s, act_scale, w_scale_mult=1.0, cout=32, bias=1.0):
+    w = randn(cout, C, k, k, scale=0.3)
+    ws = (np.abs(w).reshape(cout, -1).max(1) / 127).astype(np.float32)
+    wq = np.clip(np.round(w / ws[:, None, None, None]), -127, 127).astype(np.int8)
+    nodes = [h.make_node("QuantizeLinear", ["x", "s", "z"], ["q"]), h.make_node("DequantizeLinear", ["q", "s", "z"], ["dq"]),
+             h.make_node("DequantizeLinear", ["wq", "ws"], ["wd"], axis=0), h.make_node("Conv", ["dq", "wd", "b"], ["y"], kernel_shape=[k, k], strides=[s, s])]
+    return model(nodes, {"x": [N, C, 12, 10]}, ["y"], {"s": np.array(act_scale, np.float32), "z": np.array(0, np.int8), "wq": wq,
+                                                      "ws": ws * w_scale_mult, "b": randn(cout) * bias})
+
+
+def test_qdq_pointwise_stride():
+    """1x1 stride 2: the Q/DQ goes after the strided Slice, so TensorRT still sees DequantizeLinear -> MatMul."""
+    check(_qconv(1, 2, 4 / 127), {"x": randn(N, C, 12, 10)}, expect=["Conv"], tol=2e-3, tol16=3e-2)
+
+
+def test_qdq_fp16_subnormal_scales():
+    """act scale x weight scale below the FP16 normal range: weight scales x 2^n, output x 2^-n (checked in FP16)."""
+    m = _qconv(2, 2, 2e-3, w_scale_mult=0.01, bias=0.0)
+    x = randn(N, C, 12, 10, scale=0.2)
+    from util import run
+    err, mag, st = run(m, {"x": x}, fp16=True, expect=["Conv"])
+    assert st.get("INT8 scales unsubnormalized", 0) == 1, st
+    assert err <= 0.02 * mag, (err, mag)  # without the fix: ~45% of |ref|

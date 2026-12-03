@@ -3,7 +3,7 @@ import numpy as np, onnx, onnxruntime as ort
 from onnx import TensorProto as TP, helper as h, numpy_helper as nh
 
 from nhwcops import rewrite
-from nhwcops.core import P, PINV
+from nhwcops.core import RANKS, perm, pinv
 from nhwcops.engine import Engine, build
 
 rng = np.random.default_rng(0)
@@ -12,7 +12,7 @@ rng = np.random.default_rng(0)
 def model(nodes, inputs, outputs, inits=(), opset=20):
     """inputs/outputs: {name: shape} (FP32), inits: {name: array}."""
     g = h.make_graph(nodes, "t", [h.make_tensor_value_info(k, TP.FLOAT, v) for k, v in inputs.items()],
-                     [h.make_tensor_value_info(k, TP.FLOAT, [None] * 4) for k in outputs], [nh.from_array(v, k) for k, v in dict(inits).items()])
+                     [h.make_tensor_value_info(k, TP.FLOAT, [None] * len(next(iter(inputs.values())))) for k in outputs], [nh.from_array(v, k) for k, v in dict(inits).items()])
     m = h.make_model(g, opset_imports=[h.make_opsetid("", opset)])
     onnx.checker.check_model(m)
     return m
@@ -44,15 +44,15 @@ def run(m, feeds, io="nhwc", conv="keep", fp16=False, expect=None, plugins=None,
     xs = []
     for n in names:
         x = feeds[n]
-        if io == "nhwc" and x.ndim == 4:
-            x = x.transpose(P)
+        if io == "nhwc" and x.ndim in RANKS:
+            x = x.transpose(perm(x.ndim))
         xs.append(x.astype(np.float16) if fp16 and x.dtype == np.float32 else x)
     got = eng(*xs)
     err, mag = 0.0, 0.0
     for r, g in zip(ref, got):
         g = g.astype(np.float32)
-        if io == "nhwc" and g.ndim == 4:
-            g = g.transpose(PINV)
+        if io == "nhwc" and g.ndim in RANKS:
+            g = g.transpose(pinv(g.ndim))
         assert g.shape == r.shape, (g.shape, r.shape)
         err, mag = max(err, float(np.abs(g - r).max())), max(mag, float(np.abs(r).max()))
     return err, mag, st

@@ -5,10 +5,9 @@ import onnx
 from onnx import helper
 
 from . import conv, flex, norm, pool, sample, space
-from .core import P, PINV, Ctx, compose
+from .core import Ctx, compose, perm, pinv
 
 LOWER = {**conv.OPS, **pool.OPS, **norm.OPS, **space.OPS, **sample.OPS}
-IDENT = (0, 1, 2, 3)
 
 
 class UF:
@@ -28,7 +27,13 @@ class UF:
 
 def t_perm(q, a, b):
     """Physical perm of Transpose(perm q) when its input is in layout a and its output in layout b."""
-    return compose(compose(PINV if a else IDENT, q), P if b else IDENT)
+    r = len(q)
+    ident = tuple(range(r))
+    return compose(compose(pinv(r) if a else ident, q), perm(r) if b else ident)
+
+
+def is_ident(q):
+    return tuple(q) == tuple(range(len(q)))
 
 
 def classify(ctx, skip=()):
@@ -39,17 +44,18 @@ def classify(ctx, skip=()):
             kinds[i] = ("const",)
         elif h is not None and h.can(ctx, n):
             kinds[i] = ("lower", h)
-            ts = [n.input[j] for j in h.data_in if j < len(n.input) and ctx.is4(n.input[j])] + [n.output[j] for j in h.data_out]
+            ts = [n.input[j] for j in h.data_in if j < len(n.input) and ctx.isL(n.input[j])] + [n.output[j] for j in h.data_out]
             for t in ts:
                 uf.union(t, ts[0])
-        elif n.op_type == "Transpose" and ctx.is4(n.input[0]) and len(ctx.attr(n, "perm", [])) == 4:
+        elif n.op_type == "Transpose" and ctx.isL(n.input[0]) and len(ctx.attr(n, "perm", [])) == ctx.rank(n.input[0]):
             kinds[i] = ("transpose",)
             uf.find(n.input[0]); uf.find(n.output[0])
         else:
             k = flex.kind(ctx, n)
             if k == "flex":
                 keep = flex.KEEP.get(n.op_type, set())
-                ts = [t for j, t in enumerate(n.input) if j not in keep and ctx.is4(t)] + [o for o in n.output if o and ctx.rank(o) == 4]
+                r = flex.data_rank(ctx, n)
+                ts = [t for j, t in enumerate(n.input) if j not in keep and ctx.isL(t)] + [o for o in n.output if o and ctx.rank(o) == r]
                 for t in ts:
                     uf.union(t, ts[0])
             kinds[i] = (k,) if k else ("opaque",)
@@ -61,20 +67,20 @@ def choose(ctx, kinds, uf):
     reqs, trans = defaultdict(list), []
     comp = lambda t: uf.find(t)
     for t in ctx.graph_in:
-        if ctx.is4(t):
+        if ctx.isL(t):
             reqs[comp(t)].append((ctx.io_layout(t), ctx.numel(t)))
     for t in ctx.graph_out:
-        if ctx.is4(t):
+        if ctx.isL(t):
             reqs[comp(t)].append((ctx.io_layout(t), ctx.numel(t)))
     for i, n in enumerate(ctx.g.node):
         k = kinds[i]
         if k[0] == "opaque":
             for t in list(n.input) + list(n.output):
-                if ctx.is4(t):
+                if ctx.isL(t):
                     reqs[comp(t)].append((0, ctx.numel(t)))
         elif k[0] == "lower":
             for j in k[1].fixed:
-                if j < len(n.input) and ctx.is4(n.input[j]):
+                if j < len(n.input) and ctx.isL(n.input[j]):
                     reqs[comp(n.input[j])].append((0, ctx.numel(n.input[j])))
         elif k[0] == "transpose":
             trans.append((comp(n.input[0]), comp(n.output[0]), tuple(ctx.attr(n, "perm")), ctx.numel(n.input[0])))
@@ -88,7 +94,7 @@ def choose(ctx, kinds, uf):
         s = sum(w for L, w in reqs[c] if L != l)
         for a, b, q, w in tby[c]:
             la, lb = (l if a == c else lab[a]), (l if b == c else lab[b])
-            s += w * (t_perm(q, la, lb) != IDENT)
+            s += w * (not is_ident(t_perm(q, la, lb)))
         return s
     for _ in range(50):
         changed = False
@@ -99,7 +105,7 @@ def choose(ctx, kinds, uf):
                 lab[c], changed = want, True
         if not changed:
             break
-    return lambda t: lab.get(comp(t), 0) if ctx.is4(t) else 0
+    return lambda t: lab.get(comp(t), 0) if ctx.isL(t) else 0
 
 
 def copy(ctx, n):
@@ -125,12 +131,12 @@ def rewrite(model, io="keep", conv="keep", skip=(), flat=False):
             k[1].emit(ctx, n)
             ctx.stats[f"{n.op_type} -> NHWC"] += 1
         elif k[0] == "transpose":
-            a = 1 if (n.input[0], 1) in ctx.phys and t_perm(tuple(ctx.attr(n, "perm")), 1, layout(n.output[0])) == IDENT \
+            a = 1 if (n.input[0], 1) in ctx.phys and is_ident(t_perm(tuple(ctx.attr(n, "perm")), 1, layout(n.output[0]))) \
                 else 0 if (n.input[0], 0) in ctx.phys else 1
             b = layout(n.output[0])
             q = t_perm(tuple(ctx.attr(n, "perm")), a, b)
             src = ctx.get(n.input[0], a)
-            if q == IDENT:
+            if is_ident(q):
                 if n.output[0] in ctx.graph_out and b == ctx.io_layout(n.output[0]):
                     ctx.add("Identity", [src], outputs=[n.output[0]])
                     ctx.phys[(n.output[0], b)] = n.output[0]
@@ -140,7 +146,7 @@ def rewrite(model, io="keep", conv="keep", skip=(), flat=False):
             else:
                 ctx.add("Transpose", [src], outputs=[ctx.out(n.output[0], b)], perm=list(q), name=n.name or None)
         elif k[0] in ("flex", "sink"):
-            data = [t for t in n.input if ctx.is4(t)]
+            data = [t for t in n.input if ctx.isL(t)]
             flex.emit(ctx, n, layout(data[0]))
         else:
             copy(ctx, n)
@@ -151,7 +157,8 @@ def rewrite(model, io="keep", conv="keep", skip=(), flat=False):
             if src is not None:
                 ctx.add("Identity", [src], outputs=[t])
             else:
-                ctx.add("Transpose", [ctx.phys[(t, 1 - L)]], outputs=[t], perm=list(P if L else PINV))
+                r = ctx.rank(t)
+                ctx.add("Transpose", [ctx.phys[(t, 1 - L)]], outputs=[t], perm=list(perm(r) if L else pinv(r)))
     return finish(ctx), dict(ctx.stats)
 
 
@@ -172,7 +179,7 @@ def finish(ctx):
         if ctx.io_layout(v.name) == 1:
             d = list(v.type.tensor_type.shape.dim)
             del v2.type.tensor_type.shape.dim[:]
-            v2.type.tensor_type.shape.dim.extend([d[i] for i in P])
+            v2.type.tensor_type.shape.dim.extend([d[i] for i in perm(len(d))])
         inputs.append(v2)
     outputs = []
     for v in g.output:
@@ -180,7 +187,7 @@ def finish(ctx):
         if ctx.io_layout(v.name) == 1:
             d = list(v.type.tensor_type.shape.dim)
             del v2.type.tensor_type.shape.dim[:]
-            v2.type.tensor_type.shape.dim.extend([d[i] for i in P])
+            v2.type.tensor_type.shape.dim.extend([d[i] for i in perm(len(d))])
         outputs.append(v2)
     ng = helper.make_graph(keep, g.name, inputs, outputs, inits)
     ops = [o for o in m.opset_import if o.domain != "nhwc"]
@@ -190,7 +197,6 @@ def finish(ctx):
     for p in m.metadata_props:
         out.metadata_props.add(key=p.key, value=p.value)
     ctx.stats["transposes before"] = sum(n.op_type == "Transpose" for n in g.node)
-    ctx.stats["transposes after"] = sum(n.op_type == "Transpose" and len(helper.get_attribute_value(n.attribute[0])) == 4
-                                        for n in keep if n.attribute)
+    ctx.stats["transposes after"] = sum(n.op_type == "Transpose" for n in keep)
     ctx.stats["plugin nodes"] = sum(n.domain == "nhwc" for n in keep)
     return out

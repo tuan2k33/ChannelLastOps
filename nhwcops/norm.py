@@ -1,7 +1,7 @@
-"""Normalizations ONNX fixes to the channel axis 1, on NHWC with standard ops (TensorRT fuses them into one Myelin kernel).
+"""Normalizations ONNX fixes to the channel axis 1, channels-last (1D, 2D, 3D) with standard ops (TensorRT fuses them into one Myelin kernel).
   BatchNormalization (inference)  -> Mul + Add by per-channel constants (last axis)
-  InstanceNormalization           -> mean / variance over H, W per channel
-  GroupNormalization (opset 18/21)-> Reshape [N, H, W, G, C/G], mean / variance over H, W, C/G, Reshape back, per-channel affine
+  InstanceNormalization           -> mean / variance over the spatial axes per channel
+  GroupNormalization (opset 18/21)-> Reshape [N, *S, G, C/G], mean / variance over S and C/G, Reshape back, per-channel affine
 LRN is left to TensorRT."""
 import numpy as np
 
@@ -9,7 +9,7 @@ from .core import Lower
 
 
 def bn_can(ctx, n):
-    return ctx.is4(n.input[0]) and len([o for o in n.output if o]) == 1 and not ctx.attr(n, "training_mode", 0) \
+    return ctx.isL(n.input[0]) and len([o for o in n.output if o]) == 1 and not ctx.attr(n, "training_mode", 0) \
         and all(ctx.const(t) is not None for t in n.input[1:5])
 
 
@@ -29,18 +29,19 @@ def _normalize(ctx, x, axes, eps, dt):
 
 
 def in_can(ctx, n):
-    return ctx.is4(n.input[0]) and ctx.const(n.input[1]) is not None and ctx.const(n.input[2]) is not None
+    return ctx.isL(n.input[0]) and ctx.const(n.input[1]) is not None and ctx.const(n.input[2]) is not None
 
 
 def in_emit(ctx, n):
     dt = ctx.np_dtype(n.input[0])
-    y = _normalize(ctx, ctx.get(n.input[0], 1), [1, 2], ctx.attr(n, "epsilon", 1e-5), dt)
+    r = ctx.rank(n.input[0])
+    y = _normalize(ctx, ctx.get(n.input[0], 1), list(range(1, r - 1)), ctx.attr(n, "epsilon", 1e-5), dt)
     y = ctx.add("Mul", [y, ctx.init(ctx.const(n.input[1]).astype(dt), "in_scale")])
     ctx.add("Add", [y, ctx.init(ctx.const(n.input[2]).astype(dt), "in_bias")], outputs=[ctx.out(n.output[0], 1)])
 
 
 def gn_can(ctx, n):
-    if not ctx.is4(n.input[0]) or ctx.const(n.input[1]) is None or ctx.const(n.input[2]) is None:
+    if not ctx.isL(n.input[0]) or ctx.const(n.input[1]) is None or ctx.const(n.input[2]) is None:
         return False
     s = ctx.shape(n.input[0])
     G = ctx.attr(n, "num_groups")
@@ -57,8 +58,9 @@ def gn_emit(ctx, n):
     if len(sc) == G and C != G:  # opset 18: one scale / bias per group
         sc, b = np.repeat(sc, C // G), np.repeat(b, C // G)
     x = ctx.get(n.input[0], 1)
-    y = ctx.add("Reshape", [x, ctx.i64([0, 0, 0, G, C // G])])
-    y = _normalize(ctx, y, [1, 2, 4], ctx.attr(n, "epsilon", 1e-5), dt)
+    r = ctx.rank(n.input[0])
+    y = ctx.add("Reshape", [x, ctx.i64([0] * (r - 1) + [G, C // G])])
+    y = _normalize(ctx, y, list(range(1, r - 1)) + [r], ctx.attr(n, "epsilon", 1e-5), dt)
     y = ctx.add("Reshape", [y, ctx.add("Shape", [x])])
     y = ctx.add("Mul", [y, ctx.init(sc.astype(dt), "gn_scale")])
     ctx.add("Add", [y, ctx.init(b.astype(dt), "gn_bias")], outputs=[ctx.out(n.output[0], 1)])

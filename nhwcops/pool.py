@@ -1,134 +1,141 @@
-"""Pooling on NHWC.
-  GlobalAveragePool / GlobalMaxPool          -> ReduceMean / ReduceMax over H, W
-  Max/AveragePool, kernel == stride, no pad  -> crop + Reshape [N, H/k, k, W/k, k, C] + ReduceMax / ReduceMean
-  other Max/AveragePool (overlapping, pads, dilation, ceil_mode) -> plugin nhwc::pool2d"""
+"""Pooling (1D, 2D, 3D) channels-last.
+  GlobalAveragePool / GlobalMaxPool          -> ReduceMean / ReduceMax over the spatial axes
+  Max/AveragePool, kernel == stride, no pad  -> crop + Reshape [N, o1, k1, o2, k2, ..., C] + ReduceMax / ReduceMean over the k axes
+  other Max/AveragePool (overlapping, pads, dilation, ceil_mode) -> plugin nhwc::pool (3D kernel, 1D / 2D with unit leading dims)"""
 from typing import Tuple, Union
 
-import tensorrt as trt, tensorrt.plugin as trtp
+import tensorrt.plugin as trtp
 
 from . import plugin
-from .core import Lower
+from .core import Lower, window
 
 
 def glob_emit(ctx, n):
     op = "ReduceMean" if n.op_type == "GlobalAveragePool" else "ReduceMax"
-    y = ctx.reduce(op, ctx.get(n.input[0], 1), [1, 2], 1)
+    r = ctx.rank(n.input[0])
+    y = ctx.reduce(op, ctx.get(n.input[0], 1), list(range(1, r - 1)), 1)
     ctx.add("Identity", [y], outputs=[ctx.out(n.output[0], 1)])
 
 
 def info(ctx, n):
-    if not ctx.is4(n.input[0]) or len([o for o in n.output if o]) != 1:
+    if not ctx.isL(n.input[0]) or len([o for o in n.output if o]) != 1:
         return None
     k = tuple(ctx.attr(n, "kernel_shape"))
-    if len(k) != 2:
+    if len(k) != ctx.rank(n.input[0]) - 2 or len(k) > 3 or ctx.np_dtype(n.input[0]).__name__ not in ("float16", "float32"):
         return None
-    a = dict(k=k, s=tuple(ctx.attr(n, "strides", [1, 1])), p=list(ctx.attr(n, "pads", [0] * 4)), d=tuple(ctx.attr(n, "dilations", [1, 1])),
-             ceil=ctx.attr(n, "ceil_mode", 0), cip=ctx.attr(n, "count_include_pad", 0), max=n.op_type == "MaxPool")
-    ap = ctx.attr(n, "auto_pad", b"NOTSET")
-    ap = ap.decode() if isinstance(ap, bytes) else ap
-    if ap in ("SAME_UPPER", "SAME_LOWER"):
-        s = ctx.shape(n.input[0])
-        if s is None or s[2] is None or s[3] is None:
-            return None
-        p = []
-        for i, size in enumerate(s[2:]):
-            out = -(-size // a["s"][i])
-            tot = max(0, (out - 1) * a["s"][i] + (a["k"][i] - 1) * a["d"][i] + 1 - size)
-            p.append((tot // 2, tot - tot // 2) if ap == "SAME_UPPER" else (tot - tot // 2, tot // 2))
-        a["p"] = [p[0][0], p[1][0], p[0][1], p[1][1]]
-    elif ap == "VALID":
-        a["p"] = [0, 0, 0, 0]
-    if ctx.np_dtype(n.input[0]).__name__ not in ("float16", "float32"):
+    win = window(ctx, n, k)
+    if win is None:
         return None
-    return a
+    s, d, p = win
+    return dict(k=k, s=s, d=d, p=p, nd=len(k), ceil=ctx.attr(n, "ceil_mode", 0), cip=ctx.attr(n, "count_include_pad", 0),
+                max=n.op_type == "MaxPool")
 
 
 def emit(ctx, n):
     a = info(ctx, n)
-    x, out = ctx.get(n.input[0], 1), ctx.out(n.output[0], 1)
-    (kh, kw), (sh, sw) = a["k"], a["s"]
-    if a["k"] == a["s"] and not any(a["p"]) and a["d"] == (1, 1) and not a["ceil"]:
-        nn, hh, ww, cc = (ctx.dim(x, i) for i in range(4))
-        oh, ow = ctx.add("Div", [hh, ctx.i64([kh])]), ctx.add("Div", [ww, ctx.i64([kw])])
-        ends = ctx.add("Concat", [ctx.add("Mul", [oh, ctx.i64([kh])]), ctx.add("Mul", [ow, ctx.i64([kw])])], axis=0)
-        x = ctx.add("Slice", [x, ctx.i64([0, 0]), ends, ctx.i64([1, 2])])
-        x = ctx.add("Reshape", [x, ctx.add("Concat", [nn, oh, ctx.i64([kh]), ow, ctx.i64([kw]), cc], axis=0)])
-        y = ctx.reduce("ReduceMax" if a["max"] else "ReduceMean", x, [2, 4], 0)
+    x, out, nd, k = ctx.get(n.input[0], 1), ctx.out(n.output[0], 1), a["nd"], a["k"]
+    if k == a["s"] and not any(a["p"][0] + a["p"][1]) and a["d"] == (1,) * nd and not a["ceil"]:
+        o = [ctx.add("Div", [ctx.dim(x, 1 + i), ctx.i64([k[i]])]) for i in range(nd)]
+        ends = ctx.add("Concat", [ctx.add("Mul", [o[i], ctx.i64([k[i]])]) for i in range(nd)], axis=0)
+        x = ctx.add("Slice", [x, ctx.i64([0] * nd), ends, ctx.i64(list(range(1, nd + 1)))])
+        shape = [ctx.dim(x, 0)] + [v for i in range(nd) for v in (o[i], ctx.i64([k[i]]))] + [ctx.dim(x, nd + 1)]
+        x = ctx.add("Reshape", [x, ctx.add("Concat", shape, axis=0)])
+        y = ctx.reduce("ReduceMax" if a["max"] else "ReduceMean", x, [2 + 2 * i for i in range(nd)], 0)
         ctx.add("Identity", [y], outputs=[out])
         return
-    pt, pl, pb, pr = a["p"]
-    plugin.node(ctx, "pool2d", [x], [out], kh=kh, kw=kw, sh=sh, sw=sw, pt=pt, pl=pl, pb=pb, pr=pr, dh=a["d"][0], dw=a["d"][1],
-                mode=0 if a["max"] else 1, cip=a["cip"], ceil=a["ceil"])
+    pad3 = lambda v, fill: (fill,) * (3 - nd) + tuple(v)
+    (kd, kh, kw), (sd, sh, sw), (dd, dh, dw) = pad3(k, 1), pad3(a["s"], 1), pad3(a["d"], 1)
+    (pd0, ph0, pw0), (pd1, ph1, pw1) = pad3(a["p"][0], 0), pad3(a["p"][1], 0)
+    plugin.node(ctx, "pool", [x], [out], nd=nd, kd=kd, kh=kh, kw=kw, sd=sd, sh=sh, sw=sw, pd0=pd0, ph0=ph0, pw0=pw0, pd1=pd1, ph1=ph1, pw1=pw1,
+                dd=dd, dh=dh, dw=dw, mode=0 if a["max"] else 1, cip=a["cip"], ceil=a["ceil"])
 
 
-OPS = {"GlobalAveragePool": Lower(lambda c, n: c.is4(n.input[0]), glob_emit), "GlobalMaxPool": Lower(lambda c, n: c.is4(n.input[0]), glob_emit),
+OPS = {"GlobalAveragePool": Lower(lambda c, n: c.isL(n.input[0]), glob_emit), "GlobalMaxPool": Lower(lambda c, n: c.isL(n.input[0]), glob_emit),
        "MaxPool": Lower(lambda c, n: info(c, n) is not None, emit), "AveragePool": Lower(lambda c, n: info(c, n) is not None, emit)}
 
 
 CUDA = r"""
 // a thread = one output element; consecutive threads = consecutive channels (coalesced). MODE 0 max, 1 average.
-extern "C" __global__ void __launch_bounds__(256) pool2d(const T* __restrict__ x, int N, int H, int W, int OH, int OW, T* __restrict__ y) {
+extern "C" __global__ void __launch_bounds__(256) pool(const T* __restrict__ x, int N, int D, int H, int W, int OD, int OH, int OW,
+                                                        T* __restrict__ y) {
     long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     const int c = t % C; t /= C;
     const int ow = t % OW; t /= OW;
-    const int oh = t % OH; const int n = t / OH;
+    const int oh = t % OH; t /= OH;
+    const int od = t % OD; const int n = t / OD;
     if (n >= N) return;
-    const int hs = oh * SH - PT, ws = ow * SW - PL;
-    const T* xn = x + (size_t)n * H * W * C + c;
+    const int ds = od * SD - PD, hs = oh * SH - PH, ws = ow * SW - PW;
+    const T* xn = x + (size_t)n * D * H * W * C + c;
     float acc = MODE == 0 ? -__int_as_float(0x7f800000) : 0.f;
     int cnt = 0;
     #pragma unroll
-    for (int i = 0; i < KH; i++) {
-        const int ih = hs + i * DH;
-        if (ih < 0 || ih >= H) continue;
+    for (int a = 0; a < KD; a++) {
+        const int id = ds + a * DD;
+        if (id < 0 || id >= D) continue;
         #pragma unroll
-        for (int j = 0; j < KW; j++) {
-            const int iw = ws + j * DW;
-            if (iw < 0 || iw >= W) continue;
-            const float v = LD(xn[((size_t)ih * W + iw) * C]);
-            acc = MODE == 0 ? fmaxf(acc, v) : acc + v;
-            cnt++;
+        for (int i = 0; i < KH; i++) {
+            const int ih = hs + i * DH;
+            if (ih < 0 || ih >= H) continue;
+            #pragma unroll
+            for (int j = 0; j < KW; j++) {
+                const int iw = ws + j * DW;
+                if (iw < 0 || iw >= W) continue;
+                const float v = LD(xn[(((size_t)id * H + ih) * W + iw) * C]);
+                acc = MODE == 0 ? fmaxf(acc, v) : acc + v;
+                cnt++;
+            }
         }
     }
     if (MODE == 1) {
         if (CIP) {  // window clipped to the padded input (PyTorch / onnxruntime)
-            const int he = min(hs + KH, H + PB), we = min(ws + KW, W + PR);
-            cnt = (he - hs) * (we - ws);
+            const int de = min(ds + KD, D + PD1), he = min(hs + KH, H + PH1), we = min(ws + KW, W + PW1);
+            cnt = (de - ds) * (he - hs) * (we - ws);
         }
         acc = cnt ? acc / cnt : 0.f;
     }
-    y[(((size_t)n * OH + oh) * OW + ow) * C + c] = (T)acc;
+    y[((((size_t)n * OD + od) * OH + oh) * OW + ow) * C + c] = (T)acc;
 }
 """
 
 
-def _out_hw(x, kh, kw, sh, sw, pt, pl, pb, pr, dh, dw, ceil):
-    def one(size, k, s, p0, p1, d):
-        span = size + (p0 + p1 - d * (k - 1) - 1)
+def _one(size, k, s, p0, p1, d, ceil):
+    if isinstance(size, int):
+        span = size + p0 + p1 - d * (k - 1) - 1
         if not ceil:
             return span // s + 1
-        return trtp.min(trtp.cdiv(span, s) + 1, (size + (p0 - 1)) // s + 1)  # last window must start inside the input or left pad
-    return one(x.shape_expr[1], kh, sh, pt, pb, dh), one(x.shape_expr[2], kw, sw, pl, pr, dw)
+        return min(-(-span // s) + 1, (size + p0 - 1) // s + 1)
+    span = size + (p0 + p1 - d * (k - 1) - 1)
+    if not ceil:
+        return span // s + 1
+    return trtp.min(trtp.cdiv(span, s) + 1, (size + (p0 - 1)) // s + 1)  # last window must start inside the input or left pad
 
 
-@trtp.register("nhwc::pool2d")
-def pool2d_desc(x: trtp.TensorDesc, kh: int, kw: int, sh: int, sw: int, pt: int, pl: int, pb: int, pr: int, dh: int, dw: int, mode: int, cip: int,
-                ceil: int) -> trtp.TensorDesc:
-    oh, ow = _out_hw(x, kh, kw, sh, sw, pt, pl, pb, pr, dh, dw, ceil)
-    return trtp.from_shape_expr((x.shape_expr[0], oh, ow, x.shape_expr[3]), x.dtype)
+def _dims(x, nd):
+    s = x.shape_expr
+    return (s[0], *([1] * (3 - nd)), *[s[1 + i] for i in range(nd)], s[nd + 1])
 
 
-@trtp.aot_impl("nhwc::pool2d")
-def pool2d_aot(x: trtp.TensorDesc, kh: int, kw: int, sh: int, sw: int, pt: int, pl: int, pb: int, pr: int, dh: int, dw: int, mode: int, cip: int,
-               ceil: int, outputs: Tuple[trtp.TensorDesc], tactic: int
-               ) -> Tuple[Union[str, bytes], Union[str, bytes], trtp.KernelLaunchParams, trtp.SymExprs]:
-    C = plugin.const(x.shape_expr[3])
-    code = plugin.ptx(CUDA, T=plugin.ctype(x.dtype), C=C, KH=kh, KW=kw, SH=sh, SW=sw, PT=pt, PL=pl, PB=pb, PR=pr, DH=dh, DW=dw, MODE=mode, CIP=cip)
-    oh, ow = _out_hw(x, kh, kw, sh, sw, pt, pl, pb, pr, dh, dw, ceil)
+@trtp.register("nhwc::pool")
+def pool_desc(x: trtp.TensorDesc, nd: int, kd: int, kh: int, kw: int, sd: int, sh: int, sw: int, pd0: int, ph0: int, pw0: int, pd1: int, ph1: int,
+              pw1: int, dd: int, dh: int, dw: int, mode: int, cip: int, ceil: int) -> trtp.TensorDesc:
+    N, D, H, W, C = _dims(x, nd)
+    o = (_one(D, kd, sd, pd0, pd1, dd, ceil), _one(H, kh, sh, ph0, ph1, dh, ceil), _one(W, kw, sw, pw0, pw1, dw, ceil))
+    return trtp.from_shape_expr((N, *o[3 - nd:], C), x.dtype)
+
+
+@trtp.aot_impl("nhwc::pool")
+def pool_aot(x: trtp.TensorDesc, nd: int, kd: int, kh: int, kw: int, sd: int, sh: int, sw: int, pd0: int, ph0: int, pw0: int, pd1: int, ph1: int,
+             pw1: int, dd: int, dh: int, dw: int, mode: int, cip: int, ceil: int, outputs: Tuple[trtp.TensorDesc], tactic: int
+             ) -> Tuple[Union[str, bytes], Union[str, bytes], trtp.KernelLaunchParams, trtp.SymExprs]:
+    N, D, H, W, C = _dims(x, nd)
+    C = plugin.const(C)
+    code = plugin.ptx(CUDA, T=plugin.ctype(x.dtype), C=C, KD=kd, KH=kh, KW=kw, SD=sd, SH=sh, SW=sw, PD=pd0, PH=ph0, PW=pw0, PD1=pd1, PH1=ph1,
+                      PW1=pw1, DD=dd, DH=dh, DW=dw, MODE=mode, CIP=cip)
+    o = (_one(D, kd, sd, pd0, pd1, dd, ceil), _one(H, kh, sh, ph0, ph1, dh, ceil), _one(W, kw, sw, pw0, pw1, dw, ceil))
     p = trtp.KernelLaunchParams()
-    p.grid_x = trtp.cdiv(x.shape_expr[0] * oh * ow * C, 256)
+    p.grid_x = trtp.cdiv(plugin.mul(N, *o, C), 256)
     p.block_x = 256
-    e = trtp.SymIntExprs(5)
-    for i, v in enumerate((x.shape_expr[0], x.shape_expr[1], x.shape_expr[2], oh, ow)):
+    e = trtp.SymIntExprs(7)
+    for i, v in enumerate((N, D, H, W, *o)):
         e[i] = trtp.SymInt32(v)
-    return "pool2d", code, p, e
+    return "pool", code, p, e
