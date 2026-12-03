@@ -85,9 +85,9 @@ DINOv3 ConvNeXt-T (ModelTemplate Classifier backbone, uint8 NHWC image in, resiz
 
 | Graph | opt level 3 | opt level 5 | transposes + reformats at 64 (o3 / o5) |
 |---|---|---|---|
-| FP16, original (36 transposes) | 3.36 / 9.93 / 71.30 | 3.45 / 9.28 / 64.82 | 17.1 / 15.4 ms |
-| FP16, channellast | 2.74 / 7.78 / 55.75 | 3.58 / 9.85 / 69.07 | 0 / 7.3 ms |
-| FP16, channellast `--flat` | **2.53 / 7.87 / 51.23** | **2.94 / 7.99 / 54.95** | 0 / 1.4 ms |
+| FP16, original (36 transposes) | 3.32 / 10.23 / 73.40 | 2.94 / 9.30 / 65.09 | 20.0 / 14.4 ms |
+| FP16, channellast | 2.85 / 8.20 / 55.31 | not re-measured | 0 / - ms |
+| FP16, channellast `--flat` | **2.54 / 6.34 / 42.62** | not re-measured | 0 / - ms |
 | INT8 Q/DQ, original | 2.81 / 7.18 / 47.91 | 2.55 / 6.85 / 43.38 | 16.6 / 13.3 ms |
 | INT8 Q/DQ, channellast | 1.98 / 5.19 / 34.11 | 2.83 / 7.71 / 48.21 | 0 / 7.6 ms |
 | INT8 Q/DQ, channellast `--flat` | **1.97 / 5.23 / 33.60** | **1.91 / 5.28 / 33.14** | 0 / 0.9 ms |
