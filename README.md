@@ -59,7 +59,7 @@ once for 1D / 2D / 3D, and the plugins are 3D kernels where 1D / 2D run with uni
 
 | Group (file) | Op | Channels-last form |
 |---|---|---|
-| conv | Conv 1x1 (any stride) | [strided Slice] + MatMul |
+| conv | Conv 1x1 (any stride) | [strided Slice] + MatMul; with Q/DQ and `--no-flat`: Reshape to [N*spatial, C, 1, 1] + Conv 1x1 + Reshape back |
 | conv | Conv kernel == stride, no pad (patchify, downsample) | strided Slices + Concat + MatMul |
 | conv | Conv depthwise (any kernel, stride, pads, dilation) | plugin `nhwc::dwconv` |
 | conv | other group-1 Conv | left to TensorRT (stays NCHW: the layout choice keeps it in an original-layout region) |
@@ -80,12 +80,16 @@ wants one. Not handled: LRN, LpPool, Col2Im, DeformConv, GridSample cubic / 3D.
 ### Q/DQ (INT8) graphs
 
 - Per-tensor activation Q/DQ is layout-free; per-channel Q/DQ gets its axis remapped; per-channel weight scales follow the weight
-  (Conv axis 0 -> MatMul axis 1; ConvTranspose scales repeated per kernel tap).
-- A per-tensor Q/DQ in front of a lowering that moves data (strided Slice of a 1x1 stride-s conv, patchify Slices + Concat)
-  is re-applied after the data movement, so TensorRT still sees DequantizeLinear -> MatMul and runs the GEMM in INT8.
-- A conv lowered to MatMul leaves TensorRT's Cask convs (scales multiplied in FP32) for Myelin GEMMs, which multiply act scale x weight
-  scale in FP16. When that product falls below the FP16 normal range (6.1e-5) the weight scales are raised by 2^n and the output
-  multiplied by 2^-n (test: 45% error without, 0.2% with).
+  (Conv axis 0 -> MatMul axis 1 for patchify; ConvTranspose scales repeated per kernel tap).
+- A per-tensor Q/DQ in front of a lowering that moves data (strided Slice and Reshape of a 1x1 conv, patchify Slices + Concat)
+  is re-applied after the data movement, so TensorRT still sees DequantizeLinear -> Conv / MatMul and runs it in INT8.
+- An NHWC tensor [N, H, W, C] has the memory of an NCHW [N*H*W, C, 1, 1], so with `--no-flat` an INT8 1x1 conv stays a standard
+  Conv: TensorRT runs its own INT8 conv kernel (faster and closer to FP32 than the Myelin GEMM a MatMul becomes, which adds a
+  separate output Cast kernel). Flat graphs keep the MatMul: TensorRT 11.5 fails to build them at opt level 3 (a fusePattern
+  assertion) when the Conv's [M, Co, 1, 1] output feeds a 2D elementwise op.
+- When act scale x weight scale falls below the FP16 normal range (6.1e-5) the weight scales are raised by 2^n and the output
+  multiplied by 2^-n: TensorRT multiplies the two in FP16, in Myelin GEMMs and in its own conv alike (test: 25-45% error without,
+  TensorRT's NCHW conv included; 0.2% with).
 - Depthwise convs become the plugin: with a symmetric per-tensor Q/DQ in front it reads the INT8 tensor (the scale folded into its
   weights), and when its only consumer is such a Q it writes INT8 (the Q done in its store). TensorRT cannot fuse a Q or DQ into a
   plugin, so each one left next to it would be its own kernel (~0.35 ms each at ConvNeXt stage-1 size, batch 64).
@@ -141,32 +145,33 @@ ours vs original at batch 1 (all rows, flat and not, in `cache/bench_ops.md`; on
 
 | Op | Shape | Original | Original + T | Ours | vs original | vs original + T | Original err / cos | Ours err / cos | vs original, batch 1 |
 |---|---|---|---|---|---|---|---|---|---|
-| Conv 1x1 | 256->64 @56 | 2.116 | 3.328 | 0.699 | 3.03x | 4.76x | 1.5e-03 / 1.00000 | 2.2e-03 / 1.00000 | 0.93x (0.063 / 0.068 ms) |
-| Conv 1x1 stride 2 | 256->512 @56 | 2.225 | 3.508 | 0.814 | 2.73x | 4.31x | 2.3e-03 / 1.00000 | 2.3e-03 / 1.00000 | 1.18x (0.065 / 0.055 ms) |
-| Conv patchify 4x4/4 (stem) | 3->96 @224 | 1.039 | 1.409 | 1.086 | 0.96x | 1.30x | 1.2e-03 / 1.00000 | 9.8e-04 / 1.00000 | 1.39x (0.052 / 0.037 ms) |
-| Conv 2x2/2 (downsample) | 96->192 @56 | 0.994 | 1.494 | 0.987 | 1.01x | 1.51x | 2.6e-03 / 1.00000 | 3.0e-03 / 1.00000 | 1.09x (0.042 / 0.038 ms) |
-| Conv depthwise 7x7 | 96 @56 | 1.509 | 1.815 | 0.475 | 3.18x | 3.82x | 2.7e-03 / 1.00000 | 7.8e-04 / 1.00000 | 0.46x (0.022 / 0.047 ms) |
-| Conv depthwise 7x7 | 384 @14 | 0.769 | 0.658 | 0.117 | 6.56x | 5.62x | 2.5e-03 / 1.00000 | 8.4e-04 / 1.00000 | 1.01x (0.028 / 0.027 ms) |
-| Conv depthwise 3x3 | 144 @56 | 1.975 | 2.005 | 0.679 | 2.91x | 2.95x | 1.4e-03 / 1.00000 | 7.6e-04 / 1.00000 | 1.60x (0.058 / 0.036 ms) |
-| Conv depthwise 3x3 stride 2 | 144 @56 | 1.194 | 1.271 | 0.445 | 2.68x | 2.86x | 4.3e-04 / 1.00000 | 6.7e-04 / 1.00000 | 0.66x (0.014 / 0.021 ms) |
-| INT8 Conv 1x1 | 256->64 @56 | 1.596 | 3.135 | 1.847 | 0.86x | 1.70x | 9.0e-04 / 1.00000 | 3.9e-03 / 1.00000 | 0.98x (0.059 / 0.061 ms) |
-| INT8 Conv 2x2/2 (downsample) | 96->192 @56 | 0.762 | 1.458 | 0.963 | 0.79x | 1.51x | 1.2e-03 / 1.00000 | 3.8e-03 / 1.00000 | 1.63x (0.067 / 0.041 ms) |
-| INT8 Conv depthwise 7x7 (INT8 in) | 96 @56 | 1.727 | 2.320 | 0.901 | 1.92x | 2.58x | 2.2e-03 / 1.00000 | 3.5e-03 / 1.00000 | 1.09x (0.037 / 0.034 ms) |
-| INT8 Conv depthwise 7x7 (INT8 in, out) | 96 @56 | 1.957 | 2.758 | 1.248 | 1.57x | 2.21x | 1.6e-02 / 0.99983 | 1.6e-02 / 0.99983 | 0.84x (0.069 / 0.082 ms) |
-| ConvTranspose 2x2/2 | 256->128 @28 | 1.717 | 2.160 | 1.099 | 1.56x | 1.96x | 1.7e-03 / 1.00000 | 1.7e-03 / 1.00000 | 0.88x (0.042 / 0.048 ms) |
-| GlobalAveragePool | 768 @7 | 0.072 | 0.122 | 0.070 | 1.03x | 1.73x | 4.2e-04 / 1.00000 | 4.2e-04 / 1.00000 | 0.60x (0.010 / 0.017 ms) |
-| GlobalMaxPool | 768 @7 | 0.268 | 0.269 | 0.039 | 6.81x | 6.82x | 0.0e+00 / 1.00000 | 0.0e+00 / 1.00000 | 0.99x (0.019 / 0.020 ms) |
-| MaxPool 2x2/2 | 64 @112 | 2.115 | 2.277 | 0.697 | 3.04x | 3.27x | 0.0e+00 / 1.00000 | 0.0e+00 / 1.00000 | 1.42x (0.022 / 0.015 ms) |
-| AveragePool 2x2/2 | 64 @112 | 0.700 | 2.280 | 0.696 | 1.01x | 3.27x | 3.7e-04 / 1.00000 | 3.7e-04 / 1.00000 | 0.95x (0.014 / 0.015 ms) |
-| MaxPool 3x3/2 pad 1 (plugin) | 64 @112 | 0.804 | 2.372 | 0.697 | 1.15x | 3.40x | 0.0e+00 / 1.00000 | 0.0e+00 / 1.00000 | 0.80x (0.018 / 0.023 ms) |
-| AveragePool 3x3/1 pad 1 (plugin) | 64 @56 | 0.856 | 1.263 | 0.287 | 2.99x | 4.40x | 3.5e-04 / 1.00000 | 3.5e-04 / 1.00000 | 0.96x (0.015 / 0.016 ms) |
-| BatchNormalization | 64 @112 | 1.142 | 3.544 | 1.145 | 1.00x | 3.09x | 6.0e-04 / 1.00000 | 6.0e-04 / 1.00000 | 0.87x (0.020 / 0.022 ms) |
-| InstanceNormalization | 64 @56 | 0.289 | 0.857 | 0.288 | 1.00x | 2.97x | 6.8e-04 / 1.00000 | 5.5e-04 / 1.00000 | 0.27x (0.014 / 0.054 ms) |
-| GroupNormalization 32 groups | 128 @56 | 0.580 | 1.710 | 0.576 | 1.01x | 2.97x | 6.7e-04 / 1.00000 | 3.6e-04 / 1.00000 | 0.32x (0.013 / 0.041 ms) |
-| DepthToSpace 2 (DCR) | 256 @28 | 0.465 | 1.114 | 0.467 | 1.00x | 2.39x | 0.0e+00 / 1.00000 | 0.0e+00 / 1.00000 | 0.91x (0.014 / 0.016 ms) |
-| SpaceToDepth 2 | 64 @56 | 0.469 | 1.064 | 0.465 | 1.01x | 2.29x | 0.0e+00 / 1.00000 | 0.0e+00 / 1.00000 | 0.88x (0.014 / 0.016 ms) |
-| GridSample bilinear | 64 @56, grid 56x56 | 0.475 | 0.287 | 0.301 | 1.58x | 0.95x | 4.2e-04 / 1.00000 | 4.2e-04 / 1.00000 | 0.33x (0.013 / 0.041 ms) |
-| RoiAlign avg 7x7 | 256 @56, 64 rois / image | 8.183 | 11.059 | 6.013 | 1.36x | 1.84x | 3.6e-01 / 0.99985 | 2.6e-04 / 1.00000 | 1.38x (0.130 / 0.095 ms) |
+| Conv 1x1 | 256->64 @56 | 2.408 | 3.731 | 0.770 | 3.13x | 4.84x | 1.5e-03 / 1.00000 | 2.2e-03 / 1.00000 | 4.30x (0.083 / 0.019 ms) |
+| Conv 1x1 stride 2 | 256->512 @56 | 2.406 | 3.956 | 0.967 | 2.49x | 4.09x | 2.3e-03 / 1.00000 | 2.3e-03 / 1.00000 | 1.22x (0.075 / 0.061 ms) |
+| Conv patchify 4x4/4 (stem) | 3->96 @224 | 1.397 | 1.572 | 1.208 | 1.16x | 1.30x | 1.2e-03 / 1.00000 | 9.8e-04 / 1.00000 | 1.22x (0.044 / 0.036 ms) |
+| Conv 2x2/2 (downsample) | 96->192 @56 | 1.121 | 1.673 | 1.056 | 1.06x | 1.58x | 2.6e-03 / 1.00000 | 3.0e-03 / 1.00000 | 1.41x (0.046 / 0.033 ms) |
+| Conv depthwise 7x7 | 96 @56 | 1.684 | 2.022 | 0.530 | 3.18x | 3.82x | 2.7e-03 / 1.00000 | 7.8e-04 / 1.00000 | 1.89x (0.032 / 0.017 ms) |
+| Conv depthwise 7x7 | 384 @14 | 0.554 | 0.737 | 0.141 | 3.93x | 5.22x | 2.5e-03 / 1.00000 | 8.4e-04 / 1.00000 | 0.78x (0.017 / 0.022 ms) |
+| Conv depthwise 3x3 | 144 @56 | 0.755 | 2.464 | 0.753 | 1.00x | 3.27x | 1.4e-03 / 1.00000 | 7.6e-04 / 1.00000 | 0.84x (0.017 / 0.021 ms) |
+| Conv depthwise 3x3 stride 2 | 144 @56 | 0.442 | 1.422 | 0.495 | 0.89x | 2.87x | 1.2e-03 / 1.00000 | 6.7e-04 / 1.00000 | 1.91x (0.055 / 0.029 ms) |
+| INT8 Conv 1x1 | 256->64 @56 | 1.935 | 3.804 | 2.053 | 0.94x | 1.85x | 9.0e-04 / 1.00000 | 3.9e-03 / 1.00000 | 1.50x (0.071 / 0.047 ms) |
+| INT8 Conv 1x1 `--no-flat` (Conv form) | 256->64 @56 | 1.935 | 3.804 | 1.750 | 1.11x | 2.17x | 9.0e-04 / 1.00000 | 2.3e-03 / 1.00000 | 1.64x (0.071 / 0.043 ms) |
+| INT8 Conv 2x2/2 (downsample) | 96->192 @56 | 0.866 | 1.687 | 1.094 | 0.79x | 1.54x | 1.2e-03 / 1.00000 | 3.8e-03 / 1.00000 | 0.99x (0.052 / 0.053 ms) |
+| INT8 Conv depthwise 7x7 (INT8 in) | 96 @56 | 1.939 | 2.658 | 1.073 | 1.81x | 2.48x | 3.5e-03 / 1.00000 | 3.5e-03 / 1.00000 | 0.93x (0.046 / 0.050 ms) |
+| INT8 Conv depthwise 7x7 (INT8 in, out) | 96 @56 | 2.220 | 3.416 | 1.404 | 1.58x | 2.43x | 1.6e-02 / 0.99983 | 1.6e-02 / 0.99983 | 1.31x (0.086 / 0.066 ms) |
+| ConvTranspose 2x2/2 | 256->128 @28 | 2.000 | 2.479 | 1.233 | 1.62x | 2.01x | 1.7e-03 / 1.00000 | 1.7e-03 / 1.00000 | 1.12x (0.051 / 0.046 ms) |
+| GlobalAveragePool | 768 @7 | 0.062 | 0.073 | 0.038 | 1.63x | 1.92x | 4.2e-04 / 1.00000 | 4.2e-04 / 1.00000 | 0.41x (0.012 / 0.030 ms) |
+| GlobalMaxPool | 768 @7 | 0.058 | 0.077 | 0.045 | 1.30x | 1.71x | 0.0e+00 / 1.00000 | 0.0e+00 / 1.00000 | 0.98x (0.014 / 0.014 ms) |
+| MaxPool 2x2/2 | 64 @112 | 0.788 | 2.579 | 0.783 | 1.01x | 3.29x | 0.0e+00 / 1.00000 | 0.0e+00 / 1.00000 | 0.93x (0.015 / 0.016 ms) |
+| AveragePool 2x2/2 | 64 @112 | 2.375 | 2.557 | 0.780 | 3.04x | 3.28x | 3.7e-04 / 1.00000 | 3.7e-04 / 1.00000 | 0.69x (0.016 / 0.024 ms) |
+| MaxPool 3x3/2 pad 1 (plugin) | 64 @112 | 2.298 | 2.934 | 0.870 | 2.64x | 3.37x | 0.0e+00 / 1.00000 | 0.0e+00 / 1.00000 | 1.35x (0.020 / 0.015 ms) |
+| AveragePool 3x3/1 pad 1 (plugin) | 64 @56 | 0.777 | 1.469 | 0.325 | 2.39x | 4.52x | 3.5e-04 / 1.00000 | 3.5e-04 / 1.00000 | 1.41x (0.029 / 0.021 ms) |
+| BatchNormalization | 64 @112 | 1.282 | 3.984 | 1.274 | 1.01x | 3.13x | 6.0e-04 / 1.00000 | 6.0e-04 / 1.00000 | 1.08x (0.021 / 0.019 ms) |
+| InstanceNormalization | 64 @56 | 0.345 | 0.963 | 0.323 | 1.07x | 2.98x | 6.8e-04 / 1.00000 | 5.5e-04 / 1.00000 | 0.83x (0.019 / 0.023 ms) |
+| GroupNormalization 32 groups | 128 @56 | 0.652 | 1.912 | 0.654 | 1.00x | 2.93x | 6.7e-04 / 1.00000 | 3.6e-04 / 1.00000 | 0.35x (0.011 / 0.033 ms) |
+| DepthToSpace 2 (DCR) | 256 @28 | 0.521 | 1.295 | 0.517 | 1.01x | 2.50x | 0.0e+00 / 1.00000 | 0.0e+00 / 1.00000 | 1.32x (0.018 / 0.014 ms) |
+| SpaceToDepth 2 | 64 @56 | 0.523 | 1.191 | 0.522 | 1.00x | 2.28x | 0.0e+00 / 1.00000 | 0.0e+00 / 1.00000 | 1.74x (0.032 / 0.018 ms) |
+| GridSample bilinear | 64 @56, grid 56x56 | 0.511 | 0.320 | 0.334 | 1.53x | 0.96x | 4.2e-04 / 1.00000 | 4.2e-04 / 1.00000 | 0.49x (0.014 / 0.028 ms) |
+| RoiAlign avg 7x7 | 256 @56, 64 rois / image | 9.080 | 12.186 | 6.787 | 1.34x | 1.80x | 3.6e-01 / 0.99985 | 2.6e-04 / 1.00000 | 1.41x (0.143 / 0.102 ms) |
 
 Only ops the rewrite lowers are listed. Dense convs other than 1x1 / patchify are not lowered: the layout choice leaves them in an
 original-layout region, so a graph pays exactly what it paid before for them (a single-op table row would only time TensorRT's conv
@@ -177,10 +182,33 @@ shifted Slice, MatMul by W[kh, kw] and an Add chain / balanced Add tree / Sum, 4
 every slice and partial product, 0.21x / 0.28x / 0.41x at batch 64 and 0.07-0.24x at batch 1 on the same three shapes. One MatMul to
 9 x Co followed by a shifted Sum (3.2 ms) and 3 W-tap Concat + 3 MatMuls (4.0 ms) were no better either.
 
-Read as: against the op alone (an NCHW graph with nothing to gain) every lowering is at 0.96x or better at batch 64 except the INT8 1x1
-/ patchify MatMuls (0.86x, 0.79x; TensorRT's INT8 convs vary 0.76-0.80 ms between sessions on the 2x2/2 case), which also carry 3x the
-error of TensorRT's INT8 convs (still cos 1.00000); the layout choice leaves such ops alone unless they sit next to last-axis ops,
-where the "original + T" column is the one that counts (1.5-1.7x there). Changes on 2026-12-05:
+Read as: against the op alone (an NCHW graph with nothing to gain) every lowering is at 0.89x or better at batch 64 except the INT8
+2x2/2 downsample (0.79x here, 0.80-0.92x in the two other runs of the day; error 3x TensorRT's INT8 conv, cos still 1.00000), and the
+INT8 1x1 MatMul of flat graphs, which reads 0.86-0.94x (error 4x). The layout choice leaves such ops alone unless they sit next to
+last-axis ops, where the "original + T" column is the one that counts (1.5-1.9x). TensorRT's own times move between sessions (INT8
+Conv 2x2/2: 0.76-1.00 ms; depthwise 3x3 stride 2: 1.19 ms in one session, 0.44 in the next three), so a row near 0.8x can read either
+side of it. Changes on 2026-12-05:
+- INT8 Conv 1x1 with `--no-flat`: Reshape of the NHWC tensor to [N*H*W, C, 1, 1] (the same memory) + Q/DQ + a standard Conv 1x1 +
+  Reshape back, instead of MatMul. TensorRT runs its own INT8 conv kernel: 256->64 @56 at batch 64 1.41-1.79 ms and 2.3-2.6e-3 error
+  across runs (1.1-1.4x the original op; TensorRT's NCHW INT8 conv: 0.9-1.1e-3 error), against 1.85 ms and 3.9e-3 for MatMul (0.86x).
+  The bias is an Add after the Reshape back (1.41 vs 1.77 ms inside the Conv, same run). Flat (the default) keeps the MatMul: with the
+  Conv form TensorRT 11.5 fails to build at opt level 3 (fusePattern assertion) once the Conv's [M, Co, 1, 1] output reaches a 2D
+  elementwise op (bias in or out of the Conv, a 4D bias Add, a 2D Reshape, a 1D Conv: all fail on a Q/DQ ConvNeXt-atto or the single
+  op), so the INT8 1x1 flat row stays at 0.86-0.94x. FP16 keeps MatMul everywhere: the Conv form equals the flat MatMul on the single op
+  (0.70 ms) but is slower on a whole ConvNeXt-atto (conv_mlp, all MLPs Conv 1x1; 15.2-16.4 vs 13.0-14.2 ms at batch 64, same run). The
+  FP16-subnormal scale shift applies to the Conv form too: TensorRT's own NCHW INT8 conv has the same ~25% error there (test).
+- INT8 Conv 2x2/2 (and patchify) stays strided Slices + Concat + Q/DQ + MatMul. Profile at batch 64: the 4 Slices with the re-applied
+  Q, the GEMM and a separate Cast kernel (Myelin GEMMs multiply the scales in FP16 and cast in another kernel) against TensorRT's Q +
+  INT8 conv + reformat. Tried and dropped (0.48-0.75x of the 0.76 ms original in the same runs): Conv 1x1 on the Slices + Concat
+  output (1.02 vs 0.96 ms MatMul, error 2.0e-3 vs 3.4e-3: the Slices run as 4 separate kernels plus 4 Q copies), space-to-depth by
+  Reshape + 5D / 6D Transpose before a Conv 1x1 (1.44-1.6 ms: the Transpose is a 0.9 ms shuffle), 2 Slices on the outer axes only
+  (1.10 ms), Q before the Slices (TensorRT refuses a Q in front of Slice), Q/DQ before the Slices (the Conv then runs in FP16, 1.9
+  ms), MatMul without bias (the Cast kernel stays). The FP16 2x2/2 is faster as Conv 1x1 (0.84 vs 0.99 ms at batch 64) but slower at
+  batch 1 (0.065 vs 0.038 ms), and the Cin = 3 stem is slower both ways (1.65 vs 1.08 ms), so patchify keeps MatMul in FP16 too.
+- DINOv3 ConvNeXt-T is unchanged by this: its pointwise layers are MatMul (Linear) in the ONNX and only the stem and 3 downsamples are
+  Convs, so the flat graph is the same as before (final run, o3 flat, batch 1 / 8 / 64: FP16 2.31 / 6.71 / 47.90 ms vs original 2.60 /
+  10.34 / 76.51; INT8 1.71 / 5.11 / 34.41 vs 2.31 / 7.63 / 50.82, in a slower-clocked session than the table above; cos 0.99999 and
+  0.99948 mean / 0.99911 min as before).
 - InstanceNorm / GroupNorm: plugin `nhwc::group_norm` instead of Reduce / Sub / Mul / Div (2.26 / 1.33 ms before, 0.29 / 0.58 now,
   equal to TensorRT's own). A block takes one image x 2-16+ channels (whole groups), reads its pixels once into registers while summing
   shifted x and x^2 per channel in FP32, combines per group through shared memory, and writes x * a + b from the registers; tactics

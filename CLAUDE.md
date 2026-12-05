@@ -86,7 +86,13 @@ registers the plugins: `engine.py` does it, and so must any builder of such an O
 
 INT8 in `conv.py`:
 - A per-tensor Q/DQ in front of Slice/Concat lowerings is re-applied after them.
-- When act scale x weight scale falls in the FP16 subnormal range, the weight scales get a 2^n shift.
+- When act scale x weight scale falls in the FP16 subnormal range, the weight scales get a 2^n shift (patchify MatMul and the INT8
+  1x1 Conv form; TensorRT's own NCHW INT8 conv has the same ~25% error there).
+- INT8 1x1 with `--no-flat`: Reshape to [N*H*W, C, 1, 1] -> Q/DQ -> standard Conv 1x1 (weight DQ axis 0) -> Reshape back, bias as a
+  separate Add (faster than inside the Conv). Flat keeps DQ -> MatMul: TensorRT 11.5 opt 3 asserts in `fusePattern` whenever the
+  Conv output reaches a 2D elementwise op (every variant tried fails; `test_model_qdq[flat]` guards it).
+- FP16 1x1 and patchify / 2x2/2 stay MatMul / Slices + Concat + MatMul: the Conv form loses on whole models (Myelin fusion) and at
+  batch 1. INT8 2x2/2 stays ~0.79x: Conv 1x1 after the Slices, space-to-depth Transpose, outer-axis Slices, Q before Slice all slower.
 - `dwconv` reads INT8 when its input is a symmetric per-tensor Q/DQ (the scale is folded into the weights).
 - `dwconv` writes INT8 when its only consumer is such a Q. That Q goes into `ctx.fused` and is not emitted.
 
