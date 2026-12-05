@@ -232,6 +232,7 @@ CUDA = r"""
 // a thread = VEC consecutive channels of a TH x TW tile of output pixels (one output depth); for every filter depth it walks the RH
 // input rows of the tile once, each loaded as RW pixels x VEC channels (one VEC-wide load per pixel), and adds every row into the
 // output rows it belongs to. Consecutive threads = consecutive channel groups (coalesced).
+// H2 (FP16 input, 2 channels a thread): half2 math, each input row's KW taps summed in half2 and added to an FP32 accumulator.
 template <typename E, typename V> union Pack { V v; E e[VEC]; };
 __device__ __forceinline__ TO store(float a) {
 #if OUT_I8
@@ -240,6 +241,77 @@ __device__ __forceinline__ TO store(float a) {
     return (TO)a;
 #endif
 }
+#if H2
+extern "C" __global__ void __launch_bounds__(256) dwconv(const T* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
+        int N, int D, int H, int W, int OD, int OH, int OW, TO* __restrict__ y) {
+    constexpr int CV = C / 2;
+    constexpr int RW = (TW - 1) * SW + (KW - 1) * DW + 1, RH = (TH - 1) * SH + (KH - 1) * DH + 1;
+    const int tilesW = (OW + TW - 1) / TW, tilesH = (OH + TH - 1) / TH;
+    long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int cv = t % CV; t /= CV;
+    const int twi = t % tilesW; t /= tilesW;
+    const int thi = t % tilesH; t /= tilesH;
+    const int od = t % OD; const int n = t / OD;
+    if (n >= N) return;
+    const int c0 = cv * 2, oh0 = thi * TH, ow0 = twi * TW, ih0 = oh0 * SH - PH, iw0 = ow0 * SW - PW;
+    float2 acc[TH][TW];
+    const float2 bv = *reinterpret_cast<const float2*>(b + c0);
+    #pragma unroll
+    for (int o = 0; o < TH; o++)
+        #pragma unroll
+        for (int q = 0; q < TW; q++) acc[o][q] = bv;
+    #pragma unroll
+    for (int a = 0; a < KD; a++) {
+        const int id = od * SD - PD + a * DD;
+        if (id < 0 || id >= D) continue;
+        const T* xp = x + ((size_t)n * D + id) * H * W * C + c0;
+        #pragma unroll
+        for (int r = 0; r < RH; r++) {
+            const int ih = ih0 + r;
+            if (ih < 0 || ih >= H) continue;
+            __half2 row[RW];
+            #pragma unroll
+            for (int k = 0; k < RW; k++) {
+                const int iw = iw0 + k;
+                row[k] = (iw >= 0 && iw < W) ? *reinterpret_cast<const __half2*>(xp + ((size_t)ih * W + iw) * C) : __float2half2_rn(0.f);
+            }
+            #pragma unroll
+            for (int o = 0; o < TH; o++) {
+                const int di = r - o * SH;
+                if (di < 0 || di % DH != 0 || di / DH >= KH) continue;
+                const int i = di / DH;
+                __half2 part[TW];
+                #pragma unroll
+                for (int q = 0; q < TW; q++) part[q] = __float2half2_rn(0.f);
+                #pragma unroll
+                for (int j = 0; j < KW; j++) {
+                    const __half2 wv = __float22half2_rn(__ldg(reinterpret_cast<const float2*>(w + ((a * KH + i) * KW + j) * C + c0)));
+                    #pragma unroll
+                    for (int q = 0; q < TW; q++) part[q] = __hfma2(row[q * SW + j * DW], wv, part[q]);
+                }
+                #pragma unroll
+                for (int q = 0; q < TW; q++) {
+                    const float2 f = __half22float2(part[q]);
+                    acc[o][q].x += f.x;
+                    acc[o][q].y += f.y;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int o = 0; o < TH; o++) {
+        if (oh0 + o >= OH) continue;
+        #pragma unroll
+        for (int q = 0; q < TW; q++) {
+            if (ow0 + q >= OW) continue;
+            Pack<TO, VTO> p;
+            p.e[0] = store(acc[o][q].x);
+            p.e[1] = store(acc[o][q].y);
+            *reinterpret_cast<VTO*>(y + ((((size_t)n * OD + od) * OH + oh0 + o) * OW + ow0 + q) * C + c0) = p.v;
+        }
+    }
+}
+#else
 extern "C" __global__ void __launch_bounds__(256) dwconv(const T* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
         int N, int D, int H, int W, int OD, int OH, int OW, TO* __restrict__ y) {
     constexpr int CV = C / VEC;
@@ -286,13 +358,12 @@ extern "C" __global__ void __launch_bounds__(256) dwconv(const T* __restrict__ x
                 const int i = di / DH;
                 #pragma unroll
                 for (int j = 0; j < KW; j++) {
-                    float wv[VEC];
-                    #pragma unroll
-                    for (int v = 0; v < VEC; v++) wv[v] = __ldg(w + ((a * KH + i) * KW + j) * C + c0 + v);
+                    Pack<float, WV> wv;
+                    wv.v = __ldg(reinterpret_cast<const WV*>(w + ((a * KH + i) * KW + j) * C + c0));
                     #pragma unroll
                     for (int q = 0; q < TW; q++)
                         #pragma unroll
-                        for (int v = 0; v < VEC; v++) acc[o][q][v] += row[q * SW + j * DW][v] * wv[v];
+                        for (int v = 0; v < VEC; v++) acc[o][q][v] += row[q * SW + j * DW][v] * wv.e[v];
                 }
             }
         }
@@ -310,23 +381,27 @@ extern "C" __global__ void __launch_bounds__(256) dwconv(const T* __restrict__ x
         }
     }
 }
+#endif
 """
-# tactic -> (TH, TW, VEC): output tile per thread and channels per thread. 4x4 / 2 channels was the best on every ConvNeXt-T stage
-# (RTX 3050 Ti, batch 64: 18 layers 4.7 ms vs 9.4 ms for one channel x 4 pixels per thread); TensorRT times the others per layer.
-# Larger tiles spill registers. 1D convs use TH = 1.
+# tactic -> (TH, TW, VEC): output tile per thread and channels per thread; TensorRT times them per layer. Larger tiles spill registers.
+# 1D convs use TH = 1. FP16 input with an even channel count runs the half2 kernel (H2_TACTICS, 2 channels a thread): on the 18
+# ConvNeXt-T layers at batch 64 (RTX 3050 Ti) 4.7 -> 3.6 ms, 2x8 / 3x8 win the large stages and 1x14 / 2x16 the small ones.
 TACTICS = {1: (4, 4, 2), 2: (3, 4, 2), 3: (1, 4, 4), 4: (4, 8, 1)}
+H2_TACTICS = {1: (2, 8, 2), 2: (3, 8, 2), 3: (1, 14, 2), 4: (2, 16, 2)}
 VT = {1: "unsigned char", 2: "unsigned short", 4: "unsigned int", 8: "uint2", 16: "uint4"}
+WV = {1: "float", 2: "float2", 4: "float4"}
 SIZE = {trt.int8: 1, trt.float16: 2, trt.float32: 4}
 OT = {1: trt.float16, 2: trt.float32, 3: trt.int8}
 
 
 def _config(tactic, C, dt, odt, oned):
-    th, tw, vec = TACTICS.get(tactic, TACTICS[1])
+    h2 = dt == trt.float16 and C % 2 == 0
+    th, tw, vec = (H2_TACTICS if h2 else TACTICS).get(tactic, (H2_TACTICS if h2 else TACTICS)[1])
     if oned:
         th, tw = 1, th * tw
     while C % vec:
         vec //= 2
-    return th, tw, vec, VT[vec * SIZE[dt]], VT[vec * SIZE[odt]]
+    return th, tw, vec, VT[vec * SIZE[dt]], VT[vec * SIZE[odt]], h2
 
 
 def _dims(x, nd, fd, fh, fw):
@@ -363,7 +438,7 @@ def dwconv_desc(x: trtp.TensorDesc, w: trtp.TensorDesc, b: trtp.TensorDesc, nd: 
 @trtp.autotune("nhwc::dwconv")
 def dwconv_tune(x: trtp.TensorDesc, w: trtp.TensorDesc, b: trtp.TensorDesc, outputs: Tuple[trtp.TensorDesc]) -> List[trtp.AutoTuneCombination]:
     ts = ("FP16", "FP32", "INT8")
-    return [trtp.AutoTuneCombination(f"{i}, FP32, FP32, {o}", "LINEAR", list(TACTICS)) for i in ts for o in ts]
+    return [trtp.AutoTuneCombination(f"{i}, FP32, FP32, {o}", "LINEAR", list(H2_TACTICS if i == "FP16" else TACTICS)) for i in ts for o in ts]
 
 
 @trtp.aot_impl("nhwc::dwconv")
@@ -374,9 +449,10 @@ def dwconv_aot(x: trtp.TensorDesc, w: trtp.TensorDesc, b: trtp.TensorDesc, nd: i
     N, D, H, W, C = _dims(x, nd, fd, fh, fw)
     C = plugin.const(C)
     odt = outputs[0].dtype
-    th, tw, vec, vt, vto = _config(tactic, C, x.dtype, odt, nd == 1)
+    th, tw, vec, vt, vto, h2 = _config(tactic, C, x.dtype, odt, nd == 1)
     code = plugin.ptx(CUDA, T=plugin.ctype(x.dtype), TO=plugin.ctype(odt), C=C, KD=kd, KH=kh, KW=kw, SD=sd, SH=sh, SW=sw, PD=pd0, PH=ph0,
-                      PW=pw0, DD=dd, DH=dh, DW=dw, TH=th, TW=tw, VEC=vec, VT=vt, VTO=vto, OUT_I8=int(odt == trt.int8), QO=f"{float(qo)!r}f")
+                      PW=pw0, DD=dd, DH=dh, DW=dw, TH=th, TW=tw, VEC=vec, VT=vt, VTO=vto, WV=WV[vec], H2=int(h2), OUT_I8=int(odt == trt.int8),
+                      QO=f"{float(qo)!r}f")
     od, oh, ow = _out3(D, H, W, kd, kh, kw, sd, sh, sw, pd0, ph0, pw0, pd1, ph1, pw1, dd, dh, dw)
     grid = plugin.mul(N, od, plugin.cdiv(oh, th), plugin.cdiv(ow, tw), C // vec)
     p = trtp.KernelLaunchParams()
