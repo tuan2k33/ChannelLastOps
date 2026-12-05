@@ -12,8 +12,12 @@ LayerNorm) lose the transposes around them.
 - Write NHWC CUDA kernels only where none does. They ship as TensorRT AOT Python plugins: NVRTC compiles them and the PTX is stored in
   the engine.
 - Origin: started 2026-12-03 from ModelTemplate/Classifier, where the 36 transposes around DINOv3 ConvNeXt-T's depthwise convs were the
-  cost left. The repo was named TensorRT-nhwcOps until the same day.
-- Public on GitHub (github.com/tuan2k33/ChannelLastOps, Apache-2.0, the user's decision 2026-12-03); ModelTemplate's HF model card links it.
+  cost left. The repo was named TensorRT-nhwcOps until the same day, ChannelLastOps until 2026-12-05 (renamed `channellast`, the
+  pip / package / command name, the user's decision).
+- Public on GitHub (github.com/tuan2k33/channellast, Apache-2.0, the user's decision 2026-12-03); ModelTemplate's HF model card links it.
+- Shipped as a pure-Python pip package `channellast` (PyPI, the user's decision 2026-12-05): Python AOT plugins only. Engines are
+  built with `channellast build` and then run anywhere (trtexec --loadEngine, DeepStream model-engine-file) without the package; the
+  C++ plugin library in `cross/` is not in the package (only for a Jetson without Python / AOT plugins).
 - Consumer: ModelTemplate/Classifier installs this package (`pip install -e`, `--no-deps`) and builds its ConvNeXt backbone with
   `channellast.engine.build`.
 
@@ -23,16 +27,25 @@ Run from the repo root with `.venv/bin/python`. The venv is a `mkproj` venv that
 onnx, onnxruntime, torch, timm). `pyproject.toml` only makes the package installable elsewhere.
 
 ```bash
-python -m pytest -q tests                                   # every op vs onnxruntime (FP32 + FP16) + whole models (~15 min)
+python -m pytest -q tests                                   # every op vs onnxruntime (FP32 + FP16) + whole models (~6 min)
 python -m pytest -q tests/test_ops.py -k "depthwise"        # one group / one test by name
 python -m pytest -q tests/test_models.py -k convnext_atto   # one whole model
-python convert.py in.onnx out.onnx [--flat] [--engine e.engine --shapes x:1x3x224x224,8x3x224x224,64x3x224x224] [--opt-level 3]
-python bench.py timm:convnext_tiny [--flat] [--opt-level 5] # original vs rewritten (vs flat): ms at batch 1/8/64, trtexec profile, cos
-python bench.py model.onnx --input image --shape 224x224x3 --dtype uint8 --flat
+python -m channellast convert in.onnx out.onnx [--no-flat]  # the `channellast` command once installed (pip install -e .)
+python -m channellast build in.onnx e.engine --shapes x:1x3x224x224,8x3x224x224,64x3x224x224 [--opt-level 3] [--check]
+python -m channellast bench timm:convnext_tiny [--both] [--opt-level 5]   # original vs rewritten (--both: also --no-flat): ms, profile, cos
+python -m channellast bench model.onnx --input image --shape 224x224x3 --dtype uint8
+python -m channellast bench-ops [--only dwconv]              # per-op table vs the original op on TensorRT (cache/bench_ops.md)
 ```
 
-There is no linter or build step. `jetson/` holds untested scripts, parked until there is a device: `prepare.sh` packs on the PC,
-`build.py` builds on the Jetson.
+The CLI is `channellast/cli.py`; `bench.py` / `bench_ops.py` live in the package and write to `./cache`. There is no linter or build
+step for the package. `cross/` (parked, aarch64 part untested): `make -C cross` builds a C++ TensorRT plugin library of the same
+plugins (NVRTC at engine build, PTX serialized), `make -C cross cross SYSROOT=...` cross-compiles it for a Jetson, `python
+cross/check.py` checks the x86 build against the Python plugins, `cross/pack.sh model.onnx` packs for the device. `cross/gen.py`
+generates the kernel header from `channellast/*.py` and fails when Python code that `cross/plugins.cpp` mirrors changes (fingerprints);
+after changing a plugin's defines, shapes, launch or kernel signature, update `plugins.cpp` and run `python cross/gen.py --fingerprints`.
+
+Release: bump `version` in pyproject.toml, `python -m build` (sdist + pure wheel), check the wheel in a clean venv, the user uploads
+with twine (the token is theirs).
 
 ## Architecture
 
@@ -57,7 +70,7 @@ There is no linter or build step. `jetson/` holds untested scripts, parked until
    - `ctx.get(t, L)` inserts a Transpose (or permutes a constant) on demand.
    - Shapes of new channels-last outputs are recorded as value_info, because plugin outputs are opaque to shape inference.
 5. **`finish`** runs dead-code elimination, permutes the I/O dims when `io="nhwc"`, and adds the `nhwc` opset import if plugins were used.
-6. **`flatten.flatten`** (only with `flat=True`) runs every last-axis-only op of a channels-last region on 2D `[N*spatial, C]`: elementwise,
+6. **`flatten.flatten`** (`flat=True`, the default since 2026-12-05) runs every last-axis-only op of a channels-last region on 2D `[N*spatial, C]`: elementwise,
    Q/DQ, LayerNorm, Softmax, last-axis Reduce, MatMul by a 2D weight, and the dwconv plugin (via its `fd/fh/fw` attributes). A Reshape goes
    in where a region starts and out where an op needs the spatial axes. It needs static spatial dims.
 
@@ -104,4 +117,8 @@ INT8 in `conv.py`:
   2D tensors are always LINEAR. This is why opt level 5 put reformats around the LINEAR-only plugins, and why `--flat` fixes it.
 - TensorRT does not fuse Q/DQ across a plugin boundary: each Q or DQ next to a plugin is its own kernel (~0.35 ms at ConvNeXt stage-1
   size). Fold them into the plugin instead.
-- The dwconv kernel is not bandwidth-bound at ConvNeXt sizes: INT8 input or output does not make the kernel itself faster.
+- The dwconv kernel is near the bandwidth bound at ConvNeXt sizes since the half2 kernel (2026-12-05: 3.7 ms for the 18 layers at
+  batch 64, a plain copy of the same tensors 3.1 ms); INT8 input or output does not make the kernel itself faster. A shared-memory
+  input tile with halo was slower (5.0-7.9 ms) than register tiles; ncu needs root here (ERR_NVGPUCTRPERM).
+- NVRTC needs `cuda_fp16.h` on an include path (`plugin.include()` looks in CHANNELLAST_CUDA_INCLUDE, $CUDA_HOME, /usr/local/cuda,
+  then the pip nvidia/cu*/include).

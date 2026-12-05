@@ -1,4 +1,4 @@
-# ChannelLastOps
+# channellast
 
 ONNX fixes Conv, pooling, BatchNorm/InstanceNorm/GroupNorm, DepthToSpace/SpaceToDepth, GridSample and RoiAlign to NCHW. TensorRT runs
 them channels-last inside anyway, but when such an op sits next to a last-axis op (LayerNorm over channels, a Linear as MatMul, softmax
@@ -18,13 +18,19 @@ are left exactly as they are, and ConvNeXt-like ones go NHWC end to end.
 ## Use
 
 ```bash
-pip install git+https://github.com/tuan2k33/ChannelLastOps          # or pip install -e . in a clone; needs tensorrt, cuda-core, onnx
-python convert.py model.onnx model.cl.onnx [--no-flat]               # rewritten ONNX (this package is needed to build it)
-python convert.py model.onnx model.cl.onnx --engine model.engine --shapes x:1x3x224x224,8x3x224x224,64x3x224x224
-python bench.py model.onnx --input x --shape 3x224x224 [--both]      # original vs rewritten engine: ms at batch 1/8/64, profile, cos
-python bench_ops.py [--only dwconv]                                  # per-op table: each lowering vs the original op (below)
-trtexec --loadEngine=model.engine                                    # no plugin library needed at run time (DeepStream nvinfer too)
+pip install channellast                      # or pip install -e . in a clone; [bench] adds torch, timm, onnxruntime for the benchmarks
+channellast build model.onnx model.engine --shapes x:1x3x224x224,8x3x224x224,64x3x224x224 [--opt-level 3] [--check]
+trtexec --loadEngine=model.engine            # runs on plain TensorRT: no plugin library (DeepStream model-engine-file too)
+
+channellast convert model.onnx model.cl.onnx [--no-flat]               # only the rewritten ONNX
+channellast bench model.onnx --input x --shape 3x224x224 [--both]      # original vs rewritten engine: ms at batch 1/8/64, profile, cos
+channellast bench-ops [--only dwconv]                                  # per-op table: each lowering vs the original op (below)
 ```
+
+`channellast build` rewrites the ONNX and builds the engine on this GPU; `--check` also builds the original and prints the output cos.
+Needs TensorRT with AOT Python plugins (`tensorrt.plugin.aot_impl`, recent 10.x and 11), `cuda-core` and NVRTC, and `cuda_fp16.h`
+(found in `$CUDA_HOME`, `/usr/local/cuda` or the pip `nvidia-cuda-runtime` package; `CHANNELLAST_CUDA_INCLUDE` overrides). `python -m
+channellast` works too.
 
 ```python
 import onnx
@@ -34,9 +40,12 @@ model, stats = rewrite(onnx.load("model.onnx"), io="keep", conv="keep")   # flat
 build(model, "model.engine", {"x": ((1, 3, 224, 224), (8, 3, 224, 224), (64, 3, 224, 224))})
 ```
 
-`trtexec --onnx` cannot build the rewritten ONNX: the plugins are registered from Python while building. Engines are tied to the GPU and
+`trtexec --onnx` cannot build the rewritten ONNX: the plugins are registered from Python while building, so build with `channellast
+build` (or `channellast.engine.build`) and hand the engine to trtexec / DeepStream / your runtime. Engines are tied to the GPU and
 TensorRT version, so on a Jetson build on the Jetson (NVRTC compiles for the GPU it runs on; `CHANNELLAST_ARCH=87` forces an
-architecture). `jetson/` has the scripts for that (not tested yet).
+architecture). Where the Jetson has no Python or a TensorRT without AOT plugins, `cross/` builds the same plugins as a C++ plugin
+library cross-compiled on the PC (`trtexec --onnx=model.cl.onnx --dynamicPlugins=libchannellast_plugins.so`); not part of the pip
+package, tested on x86 only.
 
 By default (flat) the channels-last region also runs on 2D [N*H*W, C] tensors where H and W are fixed: every op that only works on
 the channel axis (elementwise, Q/DQ, LayerNorm, Softmax, last-axis Reduce, MatMul, the depthwise plugin), with one Reshape in and one
@@ -82,7 +91,7 @@ wants one. Not handled: LRN, LpPool, Col2Im, DeformConv, GridSample cubic / 3D.
   weights), and when its only consumer is such a Q it writes INT8 (the Q done in its store). TensorRT cannot fuse a Q or DQ into a
   plugin, so each one left next to it would be its own kernel (~0.35 ms each at ConvNeXt stage-1 size, batch 64).
 
-## Results (RTX 3050 Ti Laptop, TensorRT 11.5, GPU time per batch, `bench.py`)
+## Results (RTX 3050 Ti Laptop, TensorRT 11.5, GPU time per batch, `channellast bench`)
 
 DINOv3 ConvNeXt-T (ModelTemplate Classifier backbone, uint8 NHWC image in, resized to 224 inside the graph), batch 1 / 8 / 64 in ms,
 all rows measured in one session (2026-12-05, driver 621.47):
@@ -120,11 +129,11 @@ batch 64 take 3.6-3.7 ms (4.7 ms with the FP32-math kernel, same session; a plai
 dropped: a shared-memory input tile with halo per block (5.05-5.9 ms in a standalone harness, vs 4.5 ms for the FP32-math kernel and
 3.5 ms for half2). ResNet18 and MobileNetV3-Small come out unchanged (0 plugins, 0 transposes, the same graph flat or not).
 
-`python bench.py model.onnx --both` reproduces a row (original, `--no-flat`, flat).
+`channellast bench model.onnx --both` reproduces a row (original, `--no-flat`, flat).
 
 ### Per op
 
-`python bench_ops.py [--only dwconv] [--batches 1,64]` builds each lowering on its own (single-op graph, FP16, realistic sizes) and
+`channellast bench-ops [--only dwconv] [--batches 1,64]` builds each lowering on its own (single-op graph, FP16, realistic sizes) and
 compares, on TensorRT at opt level 3: the original op (NCHW in and out), the original op with the NHWC <-> NCHW transposes a
 channels-last neighbour needs, and the rewrite with NHWC I/O (flat where it changes the graph, else `--no-flat`). Errors are max
 |out - ref| / max |ref| and cosine against onnxruntime FP32 on the original graph. A row is a regression when ours is more than 3%

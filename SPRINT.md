@@ -1,18 +1,25 @@
-# SPRINT (2026-12-03)
+# SPRINT (2026-12-05)
 
 ## Doing
-- Paused 2026-12-03 23:30 (/wrap). Public on GitHub. `--flat` fixed (MatMul with an initializer weight was left out): DINOv3 FP16 o3
-  73.4 -> 42.6 ms at batch 64. Opt level 5 FP16 rows of the README table not re-measured after the fix.
-  Next command: `python bench.py cache/dinov3-convnext-tiny-fp16.onnx --input image --shape 224x224x3 --dtype uint8 --opt-level 5 --flat`
-  (and the INT8 rows again, they were measured before the fix).
-- ModelTemplate side (not done): `export.py convnext` -> check engine vs check.npz -> `export.py push convnext`.
+- Package and rename (user, 2026-12-05): pure-Python pip package `channellast` with the `channellast` command (convert / build /
+  bench / bench-ops), repo renamed ChannelLastOps -> channellast, PyPI upload by the user (twine, their token). ModelTemplate links
+  and install line follow the rename.
+- `cross/` (was `jetson/`): C++ plugin library of the same plugins, cross-compile for Jetson, parked (x86 checked, aarch64 untested;
+  not in the pip package).
+
+## Done 2026-12-05
+- dwconv half2 kernel (18 ConvNeXt-T layers 4.7 -> 3.7 ms at batch 64; copy bound 3.1 ms), flat by default (`--no-flat`), README
+  table re-measured on driver 621.47, per-op table (`channellast bench-ops`), 99 tests pass.
 
 ## Next
-- dwconv kernel: shared-memory input tile, ncu profile (4.8 ms / 18 layers, bound ~3.4 ms; not bandwidth-bound yet).
-- `--flat` as the default once more models are checked (equal or faster everywhere measured so far).
-- Transpose of [N, C, 1, 1] tensors -> Reshape (free); stem input transpose cost model (3-channel input kept NCHW today).
-- Jetson: `jetson/` scripts written, not run. Check whether the JetPack's TensorRT has `tensorrt.plugin.aot_impl`.
-- Old venv `~/.dev/venvs/TensorRT-nhwcOps` is unused since the rename (the user can delete it).
-- Public on GitHub (Apache-2.0, user 2026-12-03) through /push: the ModelTemplate HF card and README link it, pip install git+https.
+- Per-op regressions found by bench-ops (only matter if a model hits them): InstanceNorm and GridSample slower than TensorRT's own op
+  even with its transposes (2.6x, 2.7x); AveragePool k == s and GroupNorm slower than the op alone; INT8 1x1 / patchify MatMuls slower
+  with 3-4.5x the error of TensorRT's INT8 convs; dwconv at batch 1 slower than the NCHW conv alone (grid too small).
+- flat with dynamic H/W (Reshape from Shape at run time, H/W into the plugin at run time instead of fh/fw attributes): for detectors
+  that run at the native image size.
+- ONNX schema for the `nhwc` ops (onnx.defs.register_schema) so checker / shape inference / netron understand the rewritten graph:
+  only if a tool needs it.
+- Jetson: try `channellast build` on a Jetson with Python first; `cross/` only if its TensorRT lacks `tensorrt.plugin.aot_impl`.
+- Old venv `~/.dev/venvs/TensorRT-nhwcOps` is unused since the first rename (the user can delete it).
 
 ## Stuck
