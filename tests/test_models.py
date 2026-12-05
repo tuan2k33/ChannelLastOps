@@ -85,3 +85,40 @@ def test_model_flat(name):
         assert not st.get("flat ops"), st
     else:
         assert st["flat ops"] > 10 * st["flat reshapes"], st
+
+
+
+def qdq(m, act_scale=0.05):
+    """Per-tensor Q/DQ on the input of every group-1 Conv and per-channel INT8 weights (DQ on axis 0), as a QAT export has them."""
+    from onnx import helper as h, numpy_helper as nh
+    g, w = m.graph, {i.name: i for i in m.graph.initializer}
+    g.initializer.extend([nh.from_array(np.array(act_scale, np.float32), "qs"), nh.from_array(np.array(0, np.int8), "qz")])
+    nodes = []
+    for n in g.node:
+        group = next((a.i for a in n.attribute if a.name == "group"), 1)
+        if n.op_type == "Conv" and group == 1 and n.input[1] in w:
+            x, wt = n.input[0], nh.to_array(w[n.input[1]])
+            ws = (np.abs(wt).reshape(len(wt), -1).max(1) / 127).astype(np.float32)
+            g.initializer.extend([nh.from_array(np.clip(np.round(wt / ws.reshape(-1, *[1] * (wt.ndim - 1))), -127, 127).astype(np.int8),
+                                                n.input[1] + "_q"), nh.from_array(ws, n.input[1] + "_s")])
+            nodes += [h.make_node("QuantizeLinear", [x, "qs", "qz"], [x + "_q"]), h.make_node("DequantizeLinear", [x + "_q", "qs", "qz"], [x + "_dq"]),
+                      h.make_node("DequantizeLinear", [n.input[1] + "_q", n.input[1] + "_s"], [n.input[1] + "_dq"], axis=0)]
+            n.input[0], n.input[1] = x + "_dq", n.input[1] + "_dq"
+        nodes.append(n)
+    del g.node[:]; g.node.extend(nodes)
+    return m
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_model_qdq(flat):
+    """ConvNeXt-atto (conv_mlp: its MLPs are Conv 1x1) with Q/DQ convs at opt levels 3 and 5, against onnxruntime on the same graph."""
+    m = qdq(export("convnext_atto", nets()["convnext_atto"]()))
+    x = np.random.default_rng(0).standard_normal((2, 3, 96, 96)).astype(np.float32)
+    ref = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    m2, st = rewrite(m, flat=flat)
+    assert st["Conv -> NHWC"] >= 24 + 12, st
+    for o in (3, 5):
+        got = Engine(build(m2, opt_level=o))(x)[0]
+        cos = float((ref * got).sum() / np.linalg.norm(ref) / np.linalg.norm(got))
+        print(flat, o, st, f"cos {cos:.6f}")
+        assert cos > 0.999, (o, cos)

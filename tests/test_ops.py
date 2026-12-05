@@ -17,7 +17,7 @@ def conv_model(k, s=1, p=(0, 0, 0, 0), d=1, group=1, cin=C, cout=C, bias=True, o
 
 
 @pytest.mark.parametrize("k,s,p,d", [(1, 1, (0,) * 4, 1), (1, 2, (0,) * 4, 1), (4, 4, (0,) * 4, 1), (2, 2, (0,) * 4, 1)])
-def test_conv_matmul(k, s, p, d):
+def test_conv_pointwise_patch(k, s, p, d):
     check(conv_model(k, s, p, d), {"x": randn(N, C, H, W)}, expect=["Conv"], plugins=0, tol=1e-3)
 
 
@@ -200,19 +200,44 @@ def _qconv(k, s, act_scale, w_scale_mult=1.0, cout=32, bias=1.0):
                                                       "ws": ws * w_scale_mult, "b": randn(cout) * bias})
 
 
-def test_qdq_pointwise_stride():
-    """1x1 stride 2: the Q/DQ goes after the strided Slice, so TensorRT still sees DequantizeLinear -> MatMul."""
-    check(_qconv(1, 2, 4 / 127), {"x": randn(N, C, 12, 10)}, expect=["Conv"], tol=2e-3, tol16=3e-2)
+@pytest.mark.parametrize("flat", [False, True])
+@pytest.mark.parametrize("s", [1, 2])
+def test_qdq_pointwise(s, flat):
+    """INT8 1x1: the Q/DQ goes after the [strided Slice +] Reshape to [N*H*W, C, 1, 1], so TensorRT still sees DequantizeLinear -> Conv
+    (flat: DequantizeLinear -> MatMul)."""
+    check(_qconv(1, s, 4 / 127), {"x": randn(N, C, 12, 10)}, expect=["Conv"], tol=2e-3, tol16=3e-2, flat=flat)
 
 
-def test_qdq_fp16_subnormal_scales():
-    """act scale x weight scale below the FP16 normal range: weight scales x 2^n, output x 2^-n (checked in FP16)."""
-    m = _qconv(2, 2, 2e-3, w_scale_mult=0.01, bias=0.0)
+@pytest.mark.parametrize("flat", [False, True])
+@pytest.mark.parametrize("case", ["1x1", "2x2/2", "int8 1x1"])
+def test_conv_pointwise_patch_dynamic_batch(case, flat):
+    """1x1 (MatMul, or INT8 --no-flat: Reshape to [N*H*W, C, 1, 1] + Conv) and patchify Slices with a dynamic batch: batch 1 and 2N."""
+    import onnxruntime as ort
+    from channellast import rewrite
+    from channellast.engine import Engine, build
+    m = _qconv(1, 1, 4 / 127) if case == "int8 1x1" else conv_model(int(case[0]), int(case[0]))
+    hw = [d.dim_value for d in m.graph.input[0].type.tensor_type.shape.dim[2:]]
+    m.graph.input[0].type.tensor_type.shape.dim[0].dim_param = "N"
+    m2, st = rewrite(m, io="nhwc", flat=flat)
+    assert st.get("Conv -> NHWC") == 1, st
+    e = Engine(build(m2, shapes={"x": ((1, *hw, C), (N, *hw, C), (2 * N, *hw, C))}))
+    for b in (1, 2 * N):
+        x = randn(b, C, *hw)
+        ref = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+        got = e(x.transpose(0, 2, 3, 1))[0].transpose(0, 3, 1, 2)
+        assert np.abs(got - ref).max() <= 2e-3 * max(1.0, np.abs(ref).max())
+
+
+@pytest.mark.parametrize("k,bias", [(2, 0.0), (1, 0.0), (1, 1.0)])
+def test_qdq_fp16_subnormal_scales(k, bias):
+    """act scale x weight scale below the FP16 normal range: weight scales x 2^n, output x 2^-n (checked in FP16). Patchify MatMul and
+    INT8 1x1 Conv (where TensorRT's own NCHW conv has the same ~25% error)."""
+    m = _qconv(k, k, 2e-3, w_scale_mult=0.01, bias=bias)
     x = randn(N, C, 12, 10, scale=0.2)
     from util import run
     err, mag, st = run(m, {"x": x}, fp16=True, expect=["Conv"])
     assert st.get("INT8 scales unsubnormalized", 0) == 1, st
-    assert err <= 0.02 * mag, (err, mag)  # without the fix: ~45% of |ref|
+    assert err <= 0.02 * mag, (err, mag)  # without the fix: ~25-45% of |ref|
 
 
 def _qdw(out_q, k=7, nd=2):

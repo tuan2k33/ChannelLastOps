@@ -1,12 +1,13 @@
 """Conv / ConvTranspose (1D, 2D, 3D) channels-last.
-  1x1 (any stride)                  -> [strided Slice] + MatMul over the channel axis
+  1x1 (any stride)                  -> [strided Slice] + MatMul over the channel axis; with a Q/DQ input and --no-flat: Reshape
+                                       to [N*S, C, 1, 1] + Q/DQ + Conv 1x1 + Reshape back (TensorRT's own INT8 conv)
   kernel == stride, no pad (patchify)-> prod(k) strided Slices + Concat + MatMul
   depthwise (group == C, any kernel / stride / pad / dilation) -> plugin nhwc::dwconv
   other group-1 convs               -> left to TensorRT (an im2col MatMul was 2.8x slower: the im2col tensor is k*k times the input)
   ConvTranspose kernel == stride    -> MatMul + pixel shuffle (Reshape / Transpose of inner axes / Reshape)
-INT8: a per-tensor Q/DQ in front of a Slice/Concat is re-applied after it (TensorRT then still sees DequantizeLinear -> MatMul), and
-when act scale x weight scale falls in the FP16 subnormal range (TensorRT's Myelin INT8 GEMMs multiply the two in FP16, Cask convs did
-it in FP32) the weight scales are raised by 2^n and the output multiplied by 2^-n. The depthwise plugin reads INT8 when its input is a
+INT8: a per-tensor Q/DQ in front of a Slice/Concat/Reshape is re-applied after it (TensorRT then still sees DequantizeLinear -> Conv or
+MatMul). When act scale x weight scale falls in the FP16 subnormal range (TensorRT multiplies the two in FP16, its own NCHW conv
+included: ~25% error) the weight scales are raised by 2^n and the output multiplied by 2^-n. The depthwise plugin reads INT8 when its input is a
 per-tensor symmetric Q/DQ (the scale folded into the weights) and writes INT8 when its only consumer is one (the Q folded into the store)."""
 import itertools
 from typing import List, Tuple, Union
@@ -83,19 +84,25 @@ def _act_scale(ctx, n, sz):
     return float(s) if s is not None and s.size == 1 and s.dtype == np.float16 else None
 
 
-def _matmul(ctx, n, x, f, a, act_s=None):
-    """x [..., K] @ (weight transformed by f to [K, Co]) -> (output, unshift factor or 1)."""
-    w, sh = a["w"], 0
+def _shift(ctx, n, w, act_s):
+    """(weight, n): weight scales x 2^n when act scale x weight scale falls in the FP16 subnormal range, else n = 0."""
     if w[0] == "q" and act_s is not None and w[2].size >= 1:
         lo = float(np.min(w[2].astype(np.float32))) * act_s
         if 0 < lo < FP16_NORMAL:
             sh = int(np.ceil(np.log2(FP16_NORMAL / lo)))
-            w = ("q", w[1], (w[2].astype(np.float32) * 2.0 ** sh).astype(w[2].dtype), w[3], w[4])
             ctx.stats["INT8 scales unsubnormalized"] += 1
-    y = ctx.add("MatMul", [x, ctx.wconst(w, f, 1, ctx.np_dtype(n.input[0]), n.input[1])])
-    if sh:
-        y = ctx.add("Mul", [y, ctx.init(np.array(2.0 ** -sh, ctx.np_dtype(n.input[0])), "unshift")])
-    return y
+            return ("q", w[1], (w[2].astype(np.float32) * 2.0 ** sh).astype(w[2].dtype), w[3], w[4]), sh
+    return w, 0
+
+
+def _unshift(ctx, n, y, sh):
+    return ctx.add("Mul", [y, ctx.init(np.array(2.0 ** -sh, ctx.np_dtype(n.input[0])), "unshift")]) if sh else y
+
+
+def _matmul(ctx, n, x, f, a, act_s=None):
+    """x [..., K] @ (weight transformed by f to [K, Co])."""
+    w, sh = _shift(ctx, n, a["w"], act_s)
+    return _unshift(ctx, n, ctx.add("MatMul", [x, ctx.wconst(w, f, 1, ctx.np_dtype(n.input[0]), n.input[1])]), sh)
 
 
 def _bias(ctx, n, y, out):
@@ -123,17 +130,37 @@ def emit(ctx, n):
     if kind == "pw":
         if a["s"] != (1,) * nd:
             x = ctx.add("Slice", [x, ctx.i64([0] * nd), ctx.i64([BIG] * nd), ctx.i64(list(range(1, nd + 1))), ctx.i64(list(a["s"]))])
+        if sz is not None and not ctx.flat:
+            return _conv1x1(ctx, n, x, sz, a, out)
         f = lambda w: w.reshape(w.shape[0], w.shape[1]).T
-    else:  # patch
-        # last tap start + 1 per axis, so every tap yields exactly the output size: (size - k) // s * s + 1
-        keff = ctx.i64(list(a["k"]))
-        size = ctx.add("Slice", [ctx.add("Shape", [x]), ctx.i64([1]), ctx.i64([nd + 1])])
-        st = ctx.i64(list(a["s"]))
-        ends = ctx.add("Add", [ctx.add("Mul", [ctx.add("Div", [ctx.add("Sub", [size, keff]), st]), st]), ctx.i64([1] * nd)])
-        x = _taps(ctx, x, a, ends)
-        f = lambda w: w.transpose(*range(2, w.ndim), 1, 0).reshape(-1, w.shape[0])
+        return _bias(ctx, n, _matmul(ctx, n, _requant(ctx, x, sz), f, a, _act_scale(ctx, n, sz)), out)
+    # patch: last tap start + 1 per axis, so every tap yields exactly the output size: (size - k) // s * s + 1
+    keff = ctx.i64(list(a["k"]))
+    size = ctx.add("Slice", [ctx.add("Shape", [x]), ctx.i64([1]), ctx.i64([nd + 1])])
+    st = ctx.i64(list(a["s"]))
+    ends = ctx.add("Add", [ctx.add("Mul", [ctx.add("Div", [ctx.add("Sub", [size, keff]), st]), st]), ctx.i64([1] * nd)])
+    x = _taps(ctx, x, a, ends)
+    f = lambda w: w.transpose(*range(2, w.ndim), 1, 0).reshape(-1, w.shape[0])
     x = _requant(ctx, x, sz)
     _bias(ctx, n, _matmul(ctx, n, x, f, a, _act_scale(ctx, n, sz)), out)
+
+
+def _conv1x1(ctx, n, x, sz, a, out):
+    """INT8 1x1: x [N, *S, K] has the memory of an NCHW [N*S, K, 1, 1], so Reshape -> Q/DQ -> standard Conv 1x1 -> Reshape back runs
+    as TensorRT's own INT8 conv: 1.1-1.4x the original op at 256->64 @56, batch 64, error 2.5x TensorRT's NCHW conv (MatMul: 0.86x, 4x).
+    The bias is an Add after the Reshape back (1.41 vs 1.77 ms inside the Conv). Not with --flat: TensorRT 11.5 fails to build (opt
+    level 3, fusePattern assertion) when the Conv's [M, Co, 1, 1] output reaches a 2D elementwise op, whatever the bias / Reshape / 1D
+    form. FP16 keeps MatMul (equal flat, faster on a whole ConvNeXt-atto: 13.0-14.2 vs 15.2-16.4 ms)."""
+    co = a["co"]
+    y = _requant(ctx, ctx.add("Reshape", [x, ctx.i64([-1, a["cig"], 1, 1])]), sz)
+    w, sh = _shift(ctx, n, a["w"], _act_scale(ctx, n, sz))
+    y = ctx.add("Conv", [y, ctx.wconst(w, lambda t: t.reshape(co, -1, 1, 1), 0, ctx.np_dtype(n.input[0]), n.input[1])], kernel_shape=[1, 1])
+    sp = (ctx.shape(n.output[0]) or [None] * (a["nd"] + 2))[2:]
+    if all(isinstance(d, int) and d > 0 for d in sp):
+        shape = ctx.i64([-1, *sp, co])
+    else:
+        shape = ctx.add("Concat", [ctx.add("Shape", [x], end=-1), ctx.i64([co])], axis=0)
+    _bias(ctx, n, _unshift(ctx, n, ctx.add("Reshape", [y, shape]), sh), out)
 
 
 def _int8_q(ctx, q, dq=None):
