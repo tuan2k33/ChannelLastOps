@@ -28,6 +28,21 @@ def pool_model(op, nd, k, s, p, ceil=0, cip=0):
     return model([h.make_node(op, ["x"], ["y"], **a)], {"x": shape}, ["y"]), {"x": randn(*shape)}
 
 
+def gn_model(c, g, opset=21, shape=None):
+    """GroupNormalization (InstanceNormalization when g == 0)."""
+    shape = shape or [N, c, H, W]
+    if g:
+        m = model([h.make_node("GroupNormalization", ["x", "g", "b"], ["y"], num_groups=g)], {"x": shape}, ["y"], {"g": randn(c), "b": randn(c)},
+                  opset=21)
+        if opset == 18:  # per-group scale / bias (onnx.checker refuses the deprecated GroupNormalization-18)
+            m.opset_import[0].version = 18
+            for i, t in enumerate(m.graph.initializer):
+                m.graph.initializer[i].CopyFrom(onnx.numpy_helper.from_array(randn(g), t.name))
+    else:
+        m = model([h.make_node("InstanceNormalization", ["x", "g", "b"], ["y"])], {"x": shape}, ["y"], {"g": randn(c), "b": randn(c)})
+    return m, {"x": randn(*shape) * 3 + 5}
+
+
 def gs_model(mode, pad, align):
     m = model([h.make_node("GridSample", ["x", "g"], ["y"], mode=mode, padding_mode=pad, align_corners=align)],
               {"x": [N, C, H, W], "g": [N, 7, 9, 2]}, ["y"])
@@ -75,6 +90,14 @@ CASES = {
     "pool_avg_ceil_cip": (lambda: pool_model("AveragePool", 2, 3, 2, 1, ceil=1, cip=1), False),
     "pool_max_3d": (lambda: pool_model("MaxPool", 3, 3, 1, 1), False),
     "pool_avg_1d": (lambda: pool_model("AveragePool", 1, 3, 2, 1), False),
+    "pool_max_2x2": (lambda: pool_model("MaxPool", 2, 2, 2, 0), False),
+    "instance_norm": (lambda: gn_model(C, 0), False),
+    "instance_norm_flat": (lambda: gn_model(C, 0), True),
+    "group_norm_flat": (lambda: gn_model(C, 4), True),
+    "group_norm_opset18": (lambda: gn_model(C, 4, 18), False),
+    "group_norm_c15_g5": (lambda: gn_model(15, 5), False),
+    "group_norm_g1_3d": (lambda: gn_model(C, 1, shape=SHAPES[3]), False),
+    "group_norm_long_1d": (lambda: gn_model(8, 2, shape=[2, 8, 40000]), False),
     "grid_sample_linear_reflection": (lambda: gs_model("linear", "reflection", 0), False),
     "grid_sample_nearest_border_align": (lambda: gs_model("nearest", "border", 1), False),
     "roi_align_avg_half": (lambda: ra_model("avg", "half_pixel", 0), False),

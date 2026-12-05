@@ -1,4 +1,4 @@
-// nhwc::dwconv, nhwc::pool, nhwc::grid_sample, nhwc::roi_align as C++ TensorRT plugins (IPluginV3), for building engines of a rewritten
+// nhwc::dwconv, nhwc::pool, nhwc::group_norm, nhwc::grid_sample, nhwc::roi_align as C++ TensorRT plugins (IPluginV3), for building engines of a rewritten
 // ONNX without Python: trtexec --onnx=model.nhwc.onnx --dynamicPlugins=libchannellast_plugins.so
 // Same as the Python AOT plugins in channellast/*.py: the CUDA source (generated kernels.h) gets the layer's constants as #defines and
 // NVRTC compiles it to PTX for the GPU building the engine; the PTX is serialized into the engine, so running it needs no NVRTC.
@@ -138,6 +138,7 @@ struct Layer {  // runtime facts the kernel config depends on
 struct Launch {
     int64_t threads = 0;
     std::vector<int> ints;  // the kernel's int arguments, between the input and output pointers
+    int block = 256;        // threads per block (threads is a multiple of it)
 };
 
 struct Op {
@@ -316,9 +317,21 @@ int poolShape(DimsExprs const* in, DimsExprs& out, IExprBuilder& e, A const& a) 
     return 0;
 }
 
+// pool._vec / sample._vec: channels per thread of the tactic (unknown ids take id 1), halved until it divides C and the load is <= 16 bytes
+template <size_t K> int vecOf(gen::VecTactic const (&table)[K], int id, int64_t c, DataType t) {
+    int vec = table[0].vec;
+    for (auto const& x : table)
+        if (x.id == 1) vec = x.vec;
+    for (auto const& x : table)
+        if (x.id == id) vec = x.vec;
+    while (c % vec || vec * size(t) > 16) vec /= 2;
+    return vec;
+}
+
 std::string poolCode(Layer const& l, A const& a) {
     auto s = [&](char const* k) { return std::to_string(I(a, k)); };
-    Defines d = {{"T", ctype(l.in[0])}, {"C", std::to_string(l.c)}, {"KD", s("kd")}, {"KH", s("kh")}, {"KW", s("kw")}, {"SD", s("sd")},
+    int vec = vecOf(gen::POOL_TACTICS, l.tactic, l.c, l.in[0]);
+    Defines d = {{"T", ctype(l.in[0])}, {"C", std::to_string(l.c)}, {"VEC", std::to_string(vec)}, {"VT", vt(vec * size(l.in[0]))}, {"KD", s("kd")}, {"KH", s("kh")}, {"KW", s("kw")}, {"SD", s("sd")},
                  {"SH", s("sh")}, {"SW", s("sw")}, {"PD", s("pd0")}, {"PH", s("ph0")}, {"PW", s("pw0")}, {"PD1", s("pd1")}, {"PH1", s("ph1")},
                  {"PW1", s("pw1")}, {"DD", s("dd")}, {"DH", s("dh")}, {"DW", s("dw")}, {"MODE", s("mode")}, {"CIP", s("cip")}};
     return source(d, gen::POOL);
@@ -331,7 +344,8 @@ Launch poolLaunch(PluginTensorDesc const* in, Layer const& l, A const& a) {
     for (int j = 0; j < nd; j++) v[1 + 3 - nd + j] = x.d[1 + j];
     for (int i = 0; i < 3; i++)
         o[i] = poolLen(v[1 + i], at(a, "k", i), at(a, "s", i), at(a, "p", i, "0"), at(a, "p", i, "1"), at(a, "d", i), I(a, "ceil"));
-    return {v[0] * o[0] * o[1] * o[2] * l.c, {(int) v[0], (int) v[1], (int) v[2], (int) v[3], (int) o[0], (int) o[1], (int) o[2]}};
+    int vec = vecOf(gen::POOL_TACTICS, l.tactic, l.c, l.in[0]);
+    return {v[0] * o[0] * o[1] * o[2] * (l.c / vec), {(int) v[0], (int) v[1], (int) v[2], (int) v[3], (int) o[0], (int) o[1], (int) o[2]}};
 }
 
 // ======== nhwc::grid_sample (sample.py): x [N, H, W, C], grid [N, Ho, Wo, 2] -> [N, Ho, Wo, C]
@@ -346,14 +360,75 @@ int gsShape(DimsExprs const* in, DimsExprs& out, IExprBuilder&, A const&) {
 }
 
 std::string gsCode(Layer const& l, A const& a) {
-    Defines d = {{"T", ctype(l.in[0])}, {"TG", ctype(l.in[1])}, {"C", std::to_string(l.c)}, {"NEAREST", std::to_string(I(a, "nearest"))},
+    int vec = vecOf(gen::GS_TACTICS, l.tactic, l.c, l.in[0]);
+    Defines d = {{"T", ctype(l.in[0])}, {"TG", ctype(l.in[1])}, {"C", std::to_string(l.c)}, {"VEC", std::to_string(vec)},
+                 {"VT", vt(vec * size(l.in[0]))}, {"NEAREST", std::to_string(I(a, "nearest"))},
                  {"PAD", std::to_string(I(a, "pad"))}, {"ALIGN", std::to_string(I(a, "align"))}};
     return source(d, gen::GRID_SAMPLE);
 }
 
 Launch gsLaunch(PluginTensorDesc const* in, Layer const& l, A const&) {
     Dims const &x = in[0].dims, &g = in[1].dims;
-    return {x.d[0] * g.d[1] * g.d[2] * l.c, {(int) x.d[0], (int) x.d[1], (int) x.d[2], (int) g.d[1], (int) g.d[2]}};
+    int vec = vecOf(gen::GS_TACTICS, l.tactic, l.c, l.in[0]);
+    return {x.d[0] * g.d[1] * g.d[2] * (l.c / vec), {(int) x.d[0], (int) x.d[1], (int) x.d[2], (int) g.d[1], (int) g.d[2]}};
+}
+
+// ======== nhwc::group_norm (norm.py): x [N, *S, C] (or [N*s, C] when flat), scale / bias [C] FP32 -> like x
+bool gnSupports(int pos, PluginTensorDesc const* io, A const&) {
+    if (pos == 0) return floatTypes(io[0].type);
+    if (pos < 3) return io[pos].type == DataType::kFLOAT;
+    return io[pos].type == io[0].type;
+}
+
+int gnShape(DimsExprs const* in, DimsExprs& out, IExprBuilder&, A const&) {
+    out = in[0];
+    return 0;
+}
+
+// norm._config: (CB, VEC, NT, R) of the tactic
+void gnConfig(Layer const& l, A const& a, int& cb, int& vec, int& nt, int& r) {
+    int G = I(a, "groups"), cg = (int) l.c / G, S = I(a, "s");
+    gen::NormTactic t = gen::GN_TACTICS[0];
+    for (auto const& x : gen::GN_TACTICS)
+        if (x.id == 1) t = x;
+    for (auto const& x : gen::GN_TACTICS)
+        if (x.id == l.tactic) t = x;
+    int m = 1, hi = G < gen::GN_MAX_CG / cg ? G : gen::GN_MAX_CG / cg;
+    for (int k = (t.cb + cg - 1) / cg > 1 ? (t.cb + cg - 1) / cg : 1; k <= hi; k++)
+        if (G % k == 0) {
+            m = k;
+            break;
+        }
+    cb = cg * m, vec = t.vec, nt = t.nt;
+    while (vec > 1 && (cb % vec || vec * size(l.in[0]) > 16 || nt * vec > 4096)) vec /= 2;
+    while (cb / vec > nt) nt *= 2;
+    int pl = nt / (cb / vec), rmax = gen::GN_CACHE / (vec * size(l.in[0]));
+    r = S ? (int) (rmax < (S + pl - 1) / pl ? rmax : (S + pl - 1) / pl) : rmax;
+    if (r < 1) r = 1;
+}
+
+std::string gnCode(Layer const& l, A const& a) {
+    int cb, vec, nt, r;
+    gnConfig(l, a, cb, vec, nt, r);
+    Defines d = {{"T", ctype(l.in[0])}, {"C", std::to_string(l.c)}, {"CG", std::to_string(l.c / I(a, "groups"))}, {"CB", std::to_string(cb)},
+                 {"VEC", std::to_string(vec)}, {"VT", vt(vec * size(l.in[0]))}, {"R", std::to_string(r)}, {"NT", std::to_string(nt)},
+                 {"EPS", num((double) (float) a.at("eps"), "%.9g") + "f"}};
+    return source(d, gen::GROUP_NORM);
+}
+
+// norm._dims: (N, S) of [N, *spatial, C], or of [N*s, C] when flat
+Launch gnLaunch(PluginTensorDesc const* in, Layer const& l, A const& a) {
+    Dims const& x = in[0].dims;
+    int64_t n = x.d[0], s = 1;
+    if (I(a, "flat"))
+        s = I(a, "s"), n = x.d[0] / s;
+    else
+        for (int i = 1; i < x.nbDims - 1; i++) s *= x.d[i];
+    int cb, vec, nt, r;
+    gnConfig(l, a, cb, vec, nt, r);
+    Launch L{n * (l.c / cb) * nt, {(int) n, (int) s}};
+    L.block = nt;
+    return L;
 }
 
 // ======== nhwc::roi_align (sample.py): x [N, H, W, C], rois [R, 4], batch index [R] int32 -> [R, oh, ow, C]
@@ -391,19 +466,39 @@ std::vector<int> dwTactics(DataType in) {
     return t;
 }
 
+// pool.pool_tune / sample.gs_tune / norm.gn_tune: every tactic for FP16 and FP32
+std::vector<int> poolTactics(DataType) {
+    std::vector<int> t;
+    for (auto const& x : gen::POOL_TACTICS) t.push_back(x.id);
+    return t;
+}
+
+std::vector<int> gsTactics(DataType) {
+    std::vector<int> t;
+    for (auto const& x : gen::GS_TACTICS) t.push_back(x.id);
+    return t;
+}
+
+std::vector<int> gnTactics(DataType) {
+    std::vector<int> t;
+    for (auto const& x : gen::GN_TACTICS) t.push_back(x.id);
+    return t;
+}
+
 Op const OPS[] = {
     {"dwconv", 3, {"nd", "kd", "kh", "kw", "sd", "sh", "sw", "pd0", "ph0", "pw0", "pd1", "ph1", "pw1", "dd", "dh", "dw", "fd", "fh", "fw", "ot"},
      {"qo"}, dwTactics, dwOutType, dwSupports, dwShape, dwCode, dwLaunch},
     {"pool", 1, {"nd", "kd", "kh", "kw", "sd", "sh", "sw", "pd0", "ph0", "pw0", "pd1", "ph1", "pw1", "dd", "dh", "dw", "mode", "cip", "ceil"},
-     {}, nullptr, sameType, poolSupports, poolShape, poolCode, poolLaunch},
-    {"grid_sample", 2, {"nearest", "pad", "align"}, {}, nullptr, sameType, gsSupports, gsShape, gsCode, gsLaunch},
+     {}, poolTactics, sameType, poolSupports, poolShape, poolCode, poolLaunch},
+    {"group_norm", 3, {"groups", "s", "flat"}, {"eps"}, gnTactics, sameType, gnSupports, gnShape, gnCode, gnLaunch},
+    {"grid_sample", 2, {"nearest", "pad", "align"}, {}, gsTactics, sameType, gsSupports, gsShape, gsCode, gsLaunch},
     {"roi_align", 3, {"oh", "ow", "sr", "half", "avg"}, {"scale"}, nullptr, sameType, raSupports, raShape, raCode, raLaunch},
 };
 
 char const* const NS = "nhwc";
 char const* const VERSION = "1";
 
-// ======== the IPluginV3 shared by the four ops
+// ======== the IPluginV3 shared by the five ops
 class Plugin : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
 public:
     Plugin(Op const& op, A attrs) : mOp(op), mA(std::move(attrs)) {}
@@ -474,7 +569,8 @@ public:
         for (int i = 0; i < mOp.nbInputs; i++) args.push_back(const_cast<void**>(&inputs[i]));
         for (int& v : l.ints) args.push_back(&v);
         args.push_back(const_cast<void**>(&outputs[0]));
-        CUresult r = cuLaunchKernel(mFunc, (unsigned) cdiv(l.threads, 256), 1, 1, 256, 1, 1, 0, (CUstream) stream, args.data(), nullptr);
+        CUresult r = cuLaunchKernel(mFunc, (unsigned) cdiv(l.threads, l.block), 1, 1, (unsigned) l.block, 1, 1, 0, (CUstream) stream, args.data(),
+                                    nullptr);
         if (r != CUDA_SUCCESS) {
             log(ILogger::Severity::kERROR, std::string(mOp.name) + ": cuLaunchKernel failed " + std::to_string(r));
             return 1;
