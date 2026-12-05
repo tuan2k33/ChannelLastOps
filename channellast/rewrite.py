@@ -116,11 +116,11 @@ def copy(ctx, n):
     ctx.nodes.append(new)
 
 
-def rewrite(model, io="keep", conv="keep", skip=(), flat=True):
+def rewrite(model, io="keep", skip=(), flat=True):
     """ONNX model -> (NHWC-rewritten model, stats). io: 'keep' (graph inputs/outputs as they were) or 'nhwc' (rank-4 inputs/outputs
-    channels-last); conv: 'keep' (dense convs left to TensorRT) or 'im2col'; skip: op types never lowered; flat (default): the
+    channels-last); skip: op types never lowered; flat (default): the
     channels-last region on [N*spatial, C] tensors where the spatial dims are fixed (flatten.py); where they are dynamic it stays 4D."""
-    ctx = Ctx(model, io, conv, flat)
+    ctx = Ctx(model, io, flat)
     kinds, uf = classify(ctx, skip)
     layout = choose(ctx, kinds, uf)
     for t in ctx.graph_in:

@@ -1,7 +1,7 @@
 """Every lowered op against onnxruntime: graph in/out NHWC (io="nhwc") so the op itself is the only thing between them.
     pytest -q tests/test_ops.py"""
 import numpy as np, pytest
-from onnx import helper as h
+from onnx import helper as h, numpy_helper as nh
 
 from util import check, model, randn
 
@@ -25,10 +25,6 @@ def test_conv_matmul(k, s, p, d):
 @pytest.mark.parametrize("k,s,p,d", [(7, 1, (3,) * 4, 1), (3, 2, (1,) * 4, 1), (3, 1, (2,) * 4, 2), (5, 1, (1, 2, 3, 0), 1), (3, 1, (0,) * 4, 1)])
 def test_conv_depthwise(k, s, p, d, flat):
     check(conv_model(k, s, p, d, group=C), {"x": randn(N, C, H, W)}, expect=["Conv"], plugins=1, flat=flat)
-
-
-def test_conv_im2col():
-    check(conv_model(3, 1, (1,) * 4, 1, cout=24), {"x": randn(N, C, H, W)}, conv="im2col", expect=["Conv"], plugins=0, tol=1e-3)
 
 
 def test_conv_dense_left_to_tensorrt():
@@ -59,7 +55,7 @@ def pool(op, **kw):
 
 @pytest.mark.parametrize("op,kw,plugins", [
     ("GlobalAveragePool", {}, 0), ("GlobalMaxPool", {}, 0),
-    ("MaxPool", dict(kernel_shape=[2, 2], strides=[2, 2]), 0), ("AveragePool", dict(kernel_shape=[3, 3], strides=[3, 3]), 0),
+    ("MaxPool", dict(kernel_shape=[2, 2], strides=[2, 2]), 1), ("AveragePool", dict(kernel_shape=[3, 3], strides=[3, 3]), 1),
     ("MaxPool", dict(kernel_shape=[3, 3], strides=[2, 2], pads=[1, 1, 1, 1]), 1),
     ("MaxPool", dict(kernel_shape=[3, 3], strides=[2, 2], ceil_mode=1), 1),
     ("MaxPool", dict(kernel_shape=[3, 3], strides=[1, 1], dilations=[2, 2], pads=[2, 2, 2, 2]), 1),
@@ -72,21 +68,45 @@ def test_pool(op, kw, plugins):
     check(pool(op, **kw), {"x": randn(N, C, H, W)}, expect=[op], plugins=plugins)
 
 
+@pytest.mark.parametrize("c", [6, 15])
+def test_pool_odd_channels(c):
+    """Fewer channels per thread when C is not a multiple of the tactic's vector."""
+    m = model([h.make_node("AveragePool", ["x"], ["y"], kernel_shape=[2, 2], strides=[2, 2])], {"x": [N, c, H, W]}, ["y"])
+    check(m, {"x": randn(N, c, H, W)}, expect=["AveragePool"], plugins=1)
+
+
 def test_batchnorm():
     m = model([h.make_node("BatchNormalization", ["x", "g", "b", "m", "v"], ["y"])], {"x": [N, C, H, W]}, ["y"],
               {"g": randn(C), "b": randn(C), "m": randn(C), "v": np.abs(randn(C)) + 0.5})
     check(m, {"x": randn(N, C, H, W)}, expect=["BatchNormalization"])
 
 
-def test_instancenorm():
+@pytest.mark.parametrize("flat", [False, True])
+def test_instancenorm(flat):
     m = model([h.make_node("InstanceNormalization", ["x", "g", "b"], ["y"])], {"x": [N, C, H, W]}, ["y"], {"g": randn(C), "b": randn(C)})
-    check(m, {"x": randn(N, C, H, W) + 1}, expect=["InstanceNormalization"], tol=1e-3, tol16=3e-2)
+    st = check(m, {"x": randn(N, C, H, W) + 1}, expect=["InstanceNormalization"], plugins=1, tol=1e-3, tol16=3e-2, flat=flat)
+    assert st.get("flat ops", 0) == flat, st
 
 
-def test_groupnorm():
-    m = model([h.make_node("GroupNormalization", ["x", "g", "b"], ["y"], num_groups=4)], {"x": [N, C, H, W]}, ["y"],
-              {"g": randn(C), "b": randn(C)}, opset=21)
-    check(m, {"x": randn(N, C, H, W) + 1}, expect=["GroupNormalization"], tol=1e-3, tol16=3e-2)
+@pytest.mark.parametrize("flat", [False, True])
+@pytest.mark.parametrize("c,g,opset", [(16, 4, 21), (16, 4, 18), (15, 5, 21), (16, 1, 21), (64, 2, 21)])
+def test_groupnorm(c, g, opset, flat):
+    """opset 18: scale / bias per group; C/G = 3: one channel a thread; G = 1 and C/G = 32: one group per block."""
+    m = model([h.make_node("GroupNormalization", ["x", "g", "b"], ["y"], num_groups=g)], {"x": [N, c, H, W]}, ["y"],
+              {"g": randn(c), "b": randn(c)}, opset=21)
+    if opset == 18:  # onnx.checker refuses the deprecated GroupNormalization-18
+        m.opset_import[0].version = 18
+        for i, t in enumerate(m.graph.initializer):
+            m.graph.initializer[i].CopyFrom(nh.from_array(randn(g), t.name))
+    st = check(m, {"x": randn(N, c, H, W) * 3 + 5}, expect=["GroupNormalization"], plugins=1, tol=1e-3, tol16=3e-2, flat=flat)
+    assert st.get("flat ops", 0) == flat, st
+
+
+def test_groupnorm_long():
+    """More pixels than the registers cache (read again in the second pass), 1D."""
+    m = model([h.make_node("GroupNormalization", ["x", "g", "b"], ["y"], num_groups=2)], {"x": [2, 8, 40000]}, ["y"],
+              {"g": randn(8), "b": randn(8)}, opset=21)
+    check(m, {"x": randn(2, 8, 40000) + 1}, expect=["GroupNormalization"], plugins=1, tol=1e-3, tol16=3e-2)
 
 
 @pytest.mark.parametrize("mode", ["DCR", "CRD"])
@@ -145,11 +165,6 @@ def test_conv_nd(nd, k, s, p, d, group, plugins):
 
 
 @pytest.mark.parametrize("nd", [1, 3])
-def test_conv_nd_im2col(nd):
-    check(nd_conv(nd, 3, 1, 1, cout=8), {"x": randn(*SHAPES[nd])}, conv="im2col", expect=["Conv"], plugins=0, tol=1e-3)
-
-
-@pytest.mark.parametrize("nd", [1, 3])
 def test_conv_transpose_nd(nd):
     m = model([h.make_node("ConvTranspose", ["x", "w", "b"], ["y"], kernel_shape=[2] * nd, strides=[2] * nd)], {"x": SHAPES[nd]}, ["y"],
               {"w": randn(C, 8, *([2] * nd), scale=0.3), "b": randn(8)})
@@ -157,7 +172,7 @@ def test_conv_transpose_nd(nd):
 
 
 @pytest.mark.parametrize("nd", [1, 3])
-@pytest.mark.parametrize("op,kw,plugins", [("GlobalAveragePool", {}, 0), ("MaxPool", dict(k=2, s=2), 0), ("AveragePool", dict(k=3, s=2, p=1), 1),
+@pytest.mark.parametrize("op,kw,plugins", [("GlobalAveragePool", {}, 0), ("MaxPool", dict(k=2, s=2), 1), ("AveragePool", dict(k=3, s=2, p=1), 1),
                                            ("MaxPool", dict(k=3, s=1, p=1), 1), ("AveragePool", dict(k=3, s=2, p=1, ceil=1, cip=1), 1)])
 def test_pool_nd(nd, op, kw, plugins):
     a = {} if not kw else dict(kernel_shape=[kw["k"]] * nd, strides=[kw["s"]] * nd, pads=[kw.get("p", 0)] * 2 * nd, ceil_mode=kw.get("ceil", 0),

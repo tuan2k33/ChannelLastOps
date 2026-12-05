@@ -5,7 +5,8 @@ Per case and batch size:
 - original + T: the same with the NHWC <-> NCHW transposes a channels-last neighbour needs (NHWC in and out), TensorRT;
 - ours: the channellast rewrite with NHWC I/O, `--no-flat`, and with flat (the default) where that changes the graph.
 Errors: max |out - ref| / max |ref| and cosine against onnxruntime FP32 on the original graph (same input), at the largest batch.
-A row is marked REGRESSION when ours is more than 3% slower than the original op alone, or its error is more than 1.5x the original's."""
+A row is marked REGRESSION when ours is more than 3% slower than the original op alone, or its error is more than 1.5x the original's.
+Only ops the rewrite lowers have a row: dense convs are not lowered (the layout choice leaves them NCHW), so they cost the same as before."""
 import argparse, sys
 from pathlib import Path
 
@@ -104,8 +105,6 @@ def cases():
     yield "Conv depthwise 7x7", "384 @14", "dwconv", lambda: C(384, 384, 14, 7, 1, 3, 384)
     yield "Conv depthwise 3x3", "144 @56", "dwconv", lambda: C(144, 144, 56, 3, 1, 1, 144)
     yield "Conv depthwise 3x3 stride 2", "144 @56", "dwconv", lambda: C(144, 144, 56, 3, 2, 1, 144)
-    yield "Conv 3x3 dense (left to TensorRT)", "64->64 @56", "conv", lambda: C(64, 64, 56, 3, 1, 1)
-    yield "Conv 3x3 dense, --conv im2col", "64->64 @56", "im2col", lambda: C(64, 64, 56, 3, 1, 1)
     yield "INT8 Conv 1x1", "256->64 @56", "conv", lambda: C(256, 64, 56, 1, int8=True)
     yield "INT8 Conv 2x2/2 (downsample)", "96->192 @56", "conv", lambda: C(96, 192, 56, 2, 2, int8=True)
     yield "INT8 Conv depthwise 7x7 (INT8 in)", "96 @56", "dwconv", lambda: C(96, 96, 56, 7, 1, 3, 96, int8=True)
@@ -195,10 +194,9 @@ def main(argv=None):
         if keys and not any(k == group or k.lower() in name.lower() for k in keys):
             continue
         m32, spec = make()
-        conv = "im2col" if group == "im2col" else "keep"
         m16 = half(m32)
-        ours, st = rewrite(m16, io="nhwc", conv=conv, flat=False)
-        flat, stf = rewrite(m16, io="nhwc", conv=conv, flat=True)
+        ours, st = rewrite(m16, io="nhwc", flat=False)
+        flat, stf = rewrite(m16, io="nhwc", flat=True)
         variants = [("ours", ours)] + ([("ours --flat", flat)] if stf.get("flat ops") else [])
         for b in bs:
             f = feeds(spec, b)

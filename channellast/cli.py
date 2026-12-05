@@ -1,5 +1,5 @@
 """channellast command line.
-    channellast convert model.onnx model.cl.onnx [--no-flat] [--io keep|nhwc] [--conv keep|im2col] [--skip MaxPool,...]
+    channellast convert model.onnx model.cl.onnx [--no-flat] [--io keep|nhwc] [--skip MaxPool,...]
     channellast build model.onnx model.engine [--shapes x:1x3x224x224,8x3x224x224,64x3x224x224] [--opt-level 3] [--check]
     channellast bench timm:convnext_tiny [--both]           # original vs rewritten engine: ms, profile, cos (needs torch, timm)
     channellast bench-ops [--only dwconv]                  # per-op table: each lowering vs the original op on TensorRT
@@ -12,7 +12,6 @@ import onnx
 
 def rewrite_args(ap):
     ap.add_argument("--io", default="keep", choices=["keep", "nhwc"], help="nhwc: rank-4 graph inputs/outputs become channels-last too")
-    ap.add_argument("--conv", default="keep", choices=["keep", "im2col"], help="im2col: dense overlapping convs as Slices + MatMul")
     ap.add_argument("--skip", default="", help="op types never lowered, comma separated")
     ap.add_argument("--no-flat", dest="flat", action="store_false",
                     help="keep the channels-last region 4D (default: [N*H*W, C] where H, W are fixed; dynamic H, W stay 4D anyway)")
@@ -23,7 +22,7 @@ def do_rewrite(m, a):
     if any(o.domain == "nhwc" for o in m.opset_import):
         print("already rewritten, kept as is")
         return m
-    m, st = rewrite(m, io=a.io, conv=a.conv, skip=tuple(s for s in a.skip.split(",") if s), flat=a.flat)
+    m, st = rewrite(m, io=a.io, skip=tuple(s for s in a.skip.split(",") if s), flat=a.flat)
     print(st)
     return m
 

@@ -42,6 +42,10 @@ def ptx(src, **defines):
     return Program(head + HEADER + src, "c++", opts).compile("ptx").code
 
 
+VT = {1: "unsigned char", 2: "unsigned short", 4: "unsigned int", 8: "uint2", 16: "uint4"}  # vector type of n bytes
+SIZE = {trt.int8: 1, trt.float16: 2, trt.float32: 4}
+
+
 def ctype(dt):
     return {trt.float16: "__half", trt.float32: "float", trt.int8: "signed char"}[dt]
 

@@ -2,7 +2,7 @@
   1x1 (any stride)                  -> [strided Slice] + MatMul over the channel axis
   kernel == stride, no pad (patchify)-> prod(k) strided Slices + Concat + MatMul
   depthwise (group == C, any kernel / stride / pad / dilation) -> plugin nhwc::dwconv
-  other group-1 convs               -> Pad + Slices + Concat + MatMul (im2col) only with conv="im2col", else left to TensorRT
+  other group-1 convs               -> left to TensorRT (an im2col MatMul was 2.8x slower: the im2col tensor is k*k times the input)
   ConvTranspose kernel == stride    -> MatMul + pixel shuffle (Reshape / Transpose of inner axes / Reshape)
 INT8: a per-tensor Q/DQ in front of a Slice/Concat is re-applied after it (TensorRT then still sees DequantizeLinear -> MatMul), and
 when act scale x weight scale falls in the FP16 subnormal range (TensorRT's Myelin INT8 GEMMs multiply the two in FP16, Cask convs did
@@ -49,8 +49,6 @@ def conv_kind(ctx, n):
     if a["group"] > 1 and a["group"] == a["co"] and a["cig"] == 1 and a["nd"] <= 3:
         b = n.input[2] if len(n.input) > 2 else ""
         return ("dw", a) if not b or ctx.const(b) is not None else (None, None)
-    if a["group"] == 1 and ctx.conv_mode == "im2col":
-        return "im2col", a
     return None, None
 
 
@@ -107,13 +105,12 @@ def _bias(ctx, n, y, out):
 
 
 def _taps(ctx, x, a, ends):
-    """prod(k) strided Slices of x [N, *S, C] (tap t starts at t*dilation), concatenated on the channel axis in (taps..., c) order."""
+    """prod(k) strided Slices of x [N, *S, C] (tap t starts at t), concatenated on the channel axis in (taps..., c) order."""
     nd = a["nd"]
     axes, steps = ctx.i64(list(range(1, nd + 1))), ctx.i64(list(a["s"]))
     parts = []
     for tap in itertools.product(*(range(k) for k in a["k"])):
-        st = [t * d for t, d in zip(tap, a["d"])]
-        parts.append(ctx.add("Slice", [x, ctx.i64(st), ctx.add("Add", [ends, ctx.i64(st)]), axes, steps]))
+        parts.append(ctx.add("Slice", [x, ctx.i64(list(tap)), ctx.add("Add", [ends, ctx.i64(list(tap))]), axes, steps]))
     return parts[0] if len(parts) == 1 else ctx.add("Concat", parts, axis=-1)
 
 
@@ -127,12 +124,9 @@ def emit(ctx, n):
         if a["s"] != (1,) * nd:
             x = ctx.add("Slice", [x, ctx.i64([0] * nd), ctx.i64([BIG] * nd), ctx.i64(list(range(1, nd + 1))), ctx.i64(list(a["s"]))])
         f = lambda w: w.reshape(w.shape[0], w.shape[1]).T
-    else:  # patch / im2col
-        b, e = a["p"]
-        if any(b + e):
-            x = ctx.add("Pad", [x, ctx.i64([0, *b, 0, 0, *e, 0])])
-        # last tap start + 1 per axis, so every tap yields exactly the output size: (size - k_eff) // s * s + 1
-        keff = ctx.i64([(k - 1) * d + 1 for k, d in zip(a["k"], a["d"])])
+    else:  # patch
+        # last tap start + 1 per axis, so every tap yields exactly the output size: (size - k) // s * s + 1
+        keff = ctx.i64(list(a["k"]))
         size = ctx.add("Slice", [ctx.add("Shape", [x]), ctx.i64([1]), ctx.i64([nd + 1])])
         st = ctx.i64(list(a["s"]))
         ends = ctx.add("Add", [ctx.add("Mul", [ctx.add("Div", [ctx.add("Sub", [size, keff]), st]), st]), ctx.i64([1] * nd)])
@@ -388,9 +382,8 @@ extern "C" __global__ void __launch_bounds__(256) dwconv(const T* __restrict__ x
 # ConvNeXt-T layers at batch 64 (RTX 3050 Ti) 4.7 -> 3.6 ms, 2x8 / 3x8 win the large stages and 1x14 / 2x16 the small ones.
 TACTICS = {1: (4, 4, 2), 2: (3, 4, 2), 3: (1, 4, 4), 4: (4, 8, 1)}
 H2_TACTICS = {1: (2, 8, 2), 2: (3, 8, 2), 3: (1, 14, 2), 4: (2, 16, 2)}
-VT = {1: "unsigned char", 2: "unsigned short", 4: "unsigned int", 8: "uint2", 16: "uint4"}
+VT, SIZE = plugin.VT, plugin.SIZE
 WV = {1: "float", 2: "float2", 4: "float4"}
-SIZE = {trt.int8: 1, trt.float16: 2, trt.float32: 4}
 OT = {1: trt.float16, 2: trt.float32, 3: trt.int8}
 
 

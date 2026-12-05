@@ -2,9 +2,9 @@
 
 At opt level 5 Myelin stores its 4D tensors NHWC8-vectorized, taking dim 1 as the channel axis (H on a channels-last tensor), and puts
 reformats around LINEAR-only plugins. A 2D tensor can only be LINEAR, so this pass runs every op of the channels-last region that works on
-the last axis alone (elementwise, Q/DQ, LayerNorm, Softmax, last-axis Reduce, MatMul by a 2D weight, the dwconv plugin) on [N*spatial, C]:
-one Reshape into 2D where the region starts and one back to [N, *spatial, C] where an op needs the spatial axes (patchify Slices,
-spatial pools, graph outputs). Needs static spatial dims; the batch dim may be dynamic."""
+the last axis alone (elementwise, Q/DQ, LayerNorm, Softmax, last-axis Reduce, MatMul by a 2D weight, the dwconv and group_norm plugins)
+on [N*spatial, C]: one Reshape into 2D where the region starts and one back to [N, *spatial, C] where an op needs the spatial axes
+(patchify Slices, spatial pools, graph outputs). Needs static spatial dims; the batch dim may be dynamic."""
 from collections import defaultdict
 
 import numpy as np, onnx
@@ -39,7 +39,10 @@ def flatten(model, seeds, stats):
     for v in list(g.value_info) + list(g.input) + list(g.output):
         t = v.type.tensor_type
         if t.HasField("shape"):
-            shape[v.name] = [d.dim_value if d.HasField("dim_value") else None for d in t.shape.dim]
+            s = [d.dim_value if d.HasField("dim_value") else None for d in t.shape.dim]
+            known = lambda s: sum(d is not None for d in s)
+            if v.name not in shape or known(s) > known(shape[v.name]):  # a graph output declared [None, ...] keeps the inferred shape
+                shape[v.name] = s
     const = {i.name: numpy_helper.to_array(i) for i in g.initializer}
     for n in g.node:
         if n.op_type == "Constant" and n.attribute[0].name == "value":
@@ -63,7 +66,8 @@ def flatten(model, seeds, stats):
         r, C = len(shape[o]), shape[o][-1]
         x = n.input[0]
         if n.domain == "nhwc":
-            return [x, o] if n.op_type == "dwconv" and feat(x) and not attr(n, "fh") else None
+            ok = n.op_type == "dwconv" and not attr(n, "fh") or n.op_type == "group_norm" and not attr(n, "flat")
+            return [x, o] if ok and feat(x) else None
         if n.domain not in ("", "ai.onnx"):
             return None
         if n.op_type in ("QuantizeLinear", "DequantizeLinear"):
@@ -160,6 +164,8 @@ def flatten(model, seeds, stats):
                 for a in new.attribute:
                     if a.name in ("fd", "fh", "fw"):
                         a.i = {"fd": fd, "fh": fh, "fw": fw}[a.name]
+                    if a.name == "flat":
+                        a.i = 1
             nodes.append(new)
             stats["flat ops"] += 1
         else:

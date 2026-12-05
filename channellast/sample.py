@@ -1,8 +1,8 @@
 """Sampling ops on NHWC feature maps, as plugins (no cheap standard-op form):
   GridSample (2D; linear/bilinear or nearest; zeros / border / reflection padding) -> nhwc::grid_sample, output [N, Ho, Wo, C]
   RoiAlign (avg / max, half_pixel / output_half_pixel)                             -> nhwc::roi_align,  output [R, oh, ow, C]
-A thread computes one output element; consecutive threads take consecutive channels, so every tap is one coalesced read."""
-from typing import Tuple, Union
+Consecutive threads take consecutive channels, so every tap is one coalesced read (GridSample: VEC channels a thread, RoiAlign: one)."""
+from typing import List, Tuple, Union
 
 import numpy as np, tensorrt as trt, tensorrt.plugin as trtp
 from onnx import TensorProto
@@ -58,20 +58,31 @@ __device__ __forceinline__ float coord(float g, int size) {
     if (PAD >= 1) v = fminf(fmaxf(v, 0.f), (float)(size - 1));
     return v;
 }
+template <typename E, typename V> union Pack { V v; E e[VEC]; };
+// a thread = VEC consecutive channels of one output pixel: the grid point is read and the taps computed once per VEC channels, each tap
+// one VEC-wide load
 extern "C" __global__ void __launch_bounds__(256) grid_sample(const T* __restrict__ x, const TG* __restrict__ grid, int N, int H, int W, int HO, int WO,
                                                                 T* __restrict__ y) {
+    constexpr int CV = C / VEC;
     long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    const int c = t % C; t /= C;
+    const int cv = t % CV; t /= CV;
     const int wo = t % WO; t /= WO;
     const int ho = t % HO; const int n = t / HO;
     if (n >= N) return;
     const TG* g = grid + (((size_t)n * HO + ho) * WO + wo) * 2;
     const float ix = coord(LD(g[0]), W), iy = coord(LD(g[1]), H);
-    const T* xn = x + (size_t)n * H * W * C + c;
-    float v = 0.f;
+    const T* xn = x + (size_t)n * H * W * C + cv * VEC;
+    float v[VEC];
+    #pragma unroll
+    for (int k = 0; k < VEC; k++) v[k] = 0.f;
     if (NEAREST) {
         const int xi = (int)rintf(ix), yi = (int)rintf(iy);
-        if (xi >= 0 && xi < W && yi >= 0 && yi < H) v = LD(xn[((size_t)yi * W + xi) * C]);
+        if (xi >= 0 && xi < W && yi >= 0 && yi < H) {
+            Pack<T, VT> p;
+            p.v = *reinterpret_cast<const VT*>(xn + ((size_t)yi * W + xi) * C);
+            #pragma unroll
+            for (int k = 0; k < VEC; k++) v[k] = LD(p.e[k]);
+        }
     } else {
         const int x0 = (int)floorf(ix), y0 = (int)floorf(iy);
         const float lx = ix - x0, ly = iy - y0;
@@ -80,11 +91,19 @@ extern "C" __global__ void __launch_bounds__(256) grid_sample(const T* __restric
             #pragma unroll
             for (int dx = 0; dx < 2; dx++) {
                 const int xi = x0 + dx, yi = y0 + dy;
-                if (xi >= 0 && xi < W && yi >= 0 && yi < H)
-                    v += (dx ? lx : 1.f - lx) * (dy ? ly : 1.f - ly) * LD(xn[((size_t)yi * W + xi) * C]);
+                if (xi >= 0 && xi < W && yi >= 0 && yi < H) {
+                    const float wt = (dx ? lx : 1.f - lx) * (dy ? ly : 1.f - ly);
+                    Pack<T, VT> p;
+                    p.v = *reinterpret_cast<const VT*>(xn + ((size_t)yi * W + xi) * C);
+                    #pragma unroll
+                    for (int k = 0; k < VEC; k++) v[k] += wt * LD(p.e[k]);
+                }
             }
     }
-    y[(((size_t)n * HO + ho) * WO + wo) * C + c] = (T)v;
+    Pack<T, VT> o;
+    #pragma unroll
+    for (int k = 0; k < VEC; k++) o.e[k] = (T)v[k];
+    *reinterpret_cast<VT*>(y + (((size_t)n * HO + ho) * WO + wo) * C + cv * VEC) = o.v;
 }
 """
 
@@ -94,14 +113,33 @@ def gs_desc(x: trtp.TensorDesc, grid: trtp.TensorDesc, nearest: int, pad: int, a
     return trtp.from_shape_expr((x.shape_expr[0], grid.shape_expr[1], grid.shape_expr[2], x.shape_expr[3]), x.dtype)
 
 
+# tactic -> channels per thread (one load of VEC * element size bytes, at most 16; halved until it divides C)
+GS_TACTICS = {1: 8, 2: 4, 3: 2, 4: 1}
+
+
+def _vec(tactic, C, dt):
+    vec = GS_TACTICS.get(tactic, GS_TACTICS[1])
+    while C % vec or vec * plugin.SIZE[dt] > 16:
+        vec //= 2
+    return vec
+
+
+@trtp.autotune("nhwc::grid_sample")
+def gs_tune(x: trtp.TensorDesc, grid: trtp.TensorDesc, outputs: Tuple[trtp.TensorDesc]) -> List[trtp.AutoTuneCombination]:
+    ts = ("FP16", "FP32")
+    return [trtp.AutoTuneCombination(f"{t}, {g}, {t}", "LINEAR", list(GS_TACTICS)) for t in ts for g in ts]
+
+
 @trtp.aot_impl("nhwc::grid_sample")
 def gs_aot(x: trtp.TensorDesc, grid: trtp.TensorDesc, nearest: int, pad: int, align: int, outputs: Tuple[trtp.TensorDesc], tactic: int
            ) -> Tuple[Union[str, bytes], Union[str, bytes], trtp.KernelLaunchParams, trtp.SymExprs]:
     C = plugin.const(x.shape_expr[3])
-    code = plugin.ptx(GS, T=plugin.ctype(x.dtype), TG=plugin.ctype(grid.dtype), C=C, NEAREST=nearest, PAD=pad, ALIGN=align)
+    vec = _vec(tactic, C, x.dtype)
+    code = plugin.ptx(GS, T=plugin.ctype(x.dtype), TG=plugin.ctype(grid.dtype), C=C, VEC=vec, VT=plugin.VT[vec * plugin.SIZE[x.dtype]],
+                      NEAREST=nearest, PAD=pad, ALIGN=align)
     s, gs = x.shape_expr, grid.shape_expr
     p = trtp.KernelLaunchParams()
-    p.grid_x = trtp.cdiv(s[0] * gs[1] * gs[2] * C, 256)
+    p.grid_x = trtp.cdiv(s[0] * gs[1] * gs[2] * (C // vec), 256)
     p.block_x = 256
     e = trtp.SymIntExprs(5)
     for i, v in enumerate((s[0], s[1], s[2], gs[1], gs[2])):

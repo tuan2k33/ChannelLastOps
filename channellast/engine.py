@@ -4,7 +4,7 @@ from pathlib import Path
 
 import tensorrt as trt
 
-from . import conv, pool, sample  # noqa: F401  (registers the plugins)
+from . import conv, norm, pool, sample  # noqa: F401  (registers the plugins)
 
 LOG = trt.Logger(trt.Logger.WARNING)
 

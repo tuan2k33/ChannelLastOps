@@ -39,12 +39,12 @@ def compose(a, b):
 
 
 class Ctx:
-    def __init__(self, model, io="keep", conv="keep", flat=False):
+    def __init__(self, model, io="keep", flat=False):
         try:
             model = onnx.shape_inference.infer_shapes(model, data_prop=True)
         except Exception:
             pass
-        self.model, self.g, self.io, self.conv_mode, self.flat = model, model.graph, io, conv, flat
+        self.model, self.g, self.io, self.flat = model, model.graph, io, flat
         self.opset = next((o.version for o in model.opset_import if o.domain in ("", "ai.onnx")), 13)
         self.inits = {i.name: i for i in self.g.initializer}
         self.vi = {}
