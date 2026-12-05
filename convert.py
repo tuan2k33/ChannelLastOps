@@ -1,5 +1,5 @@
 """ONNX -> NHWC-rewritten ONNX, and optionally the TensorRT engine (built here, on the GPU that will run it).
-    python convert.py model.onnx model.nhwc.onnx [--io keep|nhwc] [--conv keep|im2col] [--skip MaxPool,...]
+    python convert.py model.onnx model.nhwc.onnx [--io keep|nhwc] [--conv keep|im2col] [--skip MaxPool,...] [--no-flat]
     python convert.py model.onnx model.nhwc.onnx --engine model.engine --shapes x:1x3x224x224,8x3x224x224,64x3x224x224 [--opt-level 3]
 The engine needs this package only while building (the plugins' PTX is stored inside it): trtexec --loadEngine runs it as is.
 On a Jetson, run convert.py there (engines are tied to the GPU and the TensorRT version)."""
@@ -17,7 +17,8 @@ def main():
     ap.add_argument("--io", default="keep", choices=["keep", "nhwc"], help="nhwc: rank-4 graph inputs/outputs become channels-last too")
     ap.add_argument("--conv", default="keep", choices=["keep", "im2col"], help="im2col: dense overlapping convs as Slices + MatMul")
     ap.add_argument("--skip", default="", help="op types never lowered, comma separated")
-    ap.add_argument("--flat", action="store_true", help="the channels-last region on [N*H*W, C] where H, W are fixed (for opt level 5)")
+    ap.add_argument("--no-flat", dest="flat", action="store_false",
+                    help="keep the channels-last region 4D (default: [N*H*W, C] where H, W are fixed; dynamic H, W stay 4D anyway)")
     ap.add_argument("--engine")
     ap.add_argument("--shapes", help="input:min,opt,max  (each NxCxHxW-style, x-separated); several inputs with ';'")
     ap.add_argument("--opt-level", type=int, default=3)

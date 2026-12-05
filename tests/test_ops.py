@@ -220,3 +220,21 @@ def test_qdq_depthwise_int8_io(out_q, nd):
         err, mag, st = run(_qdw(out_q, nd=nd), {"x": x}, fp16=fp16, plugins=1)
         assert st.get("DQ folded into dwconv") == 1 and st.get("Q folded into dwconv", 0) == int(out_q), st
         assert err <= (4 / 127 + 2e-3 * mag if out_q else 3e-2 * mag), (fp16, err, mag)  # one INT8 step (+ FP16 rounding of the DQ)
+
+
+def test_flat_dynamic_spatial():
+    """flat needs static spatial dims: with dynamic H, W the region stays 4D (no flat ops) and the graph still builds and runs."""
+    import onnxruntime as ort
+    from channellast import rewrite
+    from channellast.engine import Engine, build
+    w = randn(C, 1, 7, 7, scale=0.3)
+    m = model([h.make_node("Conv", ["x", "w", "b"], ["c"], kernel_shape=[7, 7], pads=[3] * 4, group=C), h.make_node("Relu", ["c"], ["y"])],
+              {"x": ["N", C, "H", "W"]}, ["y"], {"w": w, "b": randn(C)})
+    m2, st = rewrite(m, io="nhwc", flat=True)
+    assert st["plugin nodes"] == 1 and not st.get("flat ops"), st
+    e = Engine(build(m2, shapes={"x": ((1, 5, 5, C), (N, H, W, C), (N, 2 * H, 2 * W, C))}))
+    for hw in ((H, W), (2 * H, 2 * W - 3)):
+        x = randn(N, C, *hw)
+        ref = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+        got = e(x.transpose(0, 2, 3, 1))[0].transpose(0, 3, 1, 2)
+        assert np.abs(got - ref).max() <= 1e-4 * max(1.0, np.abs(ref).max())

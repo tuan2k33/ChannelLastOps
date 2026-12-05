@@ -51,10 +51,11 @@ SHAPE = {"tcn1d": (2, 3, 256)}
 
 @pytest.mark.parametrize("name", ["convnext_atto", "resnet18", "mobilenetv3", "tcn1d"])
 def test_model(name):
+    """--no-flat: the channels-last region stays 4D."""
     m = export(name, nets()[name]())
     x = np.random.default_rng(0).standard_normal(SHAPE.get(name, (2, 3, 96, 96))).astype(np.float32)
     ref = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
-    m2, st = rewrite(m)
+    m2, st = rewrite(m, flat=False)
     got = Engine(build(m2))(x)[0]
     cos = float((ref * got).sum() / np.linalg.norm(ref) / np.linalg.norm(got))
     print(name, st, f"cos {cos:.6f}")
@@ -70,11 +71,11 @@ def test_model(name):
 
 @pytest.mark.parametrize("name", ["convnext_atto", "tcn1d", "resnet18"])
 def test_model_flat(name):
-    """--flat: the channels-last region on [N*spatial, C]; all-conv nets have no such region and stay as they are."""
+    """flat (the default): the channels-last region on [N*spatial, C]; all-conv nets have no such region and stay as they are."""
     m = export(name, nets()[name]())
     x = np.random.default_rng(0).standard_normal(SHAPE.get(name, (2, 3, 96, 96))).astype(np.float32)
     ref = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
-    m2, st = rewrite(m, flat=True)
+    m2, st = rewrite(m)
     for o in (3, 5):
         got = Engine(build(m2, opt_level=o))(x)[0]
         cos = float((ref * got).sum() / np.linalg.norm(ref) / np.linalg.norm(got))

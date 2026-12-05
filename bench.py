@@ -1,6 +1,7 @@
 """Original vs NHWC-rewritten ONNX on TensorRT: GPU time per batch size, output cosine, and where the time goes (trtexec per-kernel profile:
 transposes / reformats vs the rest).
-    python bench.py timm:convnext_tiny                      # exported FP16, dynamic batch, 224x224 (cache/)
+    python bench.py timm:convnext_tiny                      # exported FP16, dynamic batch, 224x224 (cache/); original vs rewritten
+    python bench.py timm:convnext_tiny --both               # original vs rewritten with --no-flat vs rewritten (flat, the default)
     python bench.py model.onnx --input x --shape 3x224x224  # any ONNX with a dynamic batch axis (shape without the batch)
     python bench.py model.onnx --input image --shape 32x32x3 --nhwc-input   # e.g. an NHWC uint8 image input"""
 import argparse, json, re, subprocess
@@ -43,17 +44,17 @@ def main():
     ap.add_argument("--batches", default="1,8,64")
     ap.add_argument("--opt-level", type=int, default=3)
     ap.add_argument("--dtype", default="float16")
-    ap.add_argument("--flat", action="store_true", help="also the --flat rewrite ([N*H*W, C] region)")
+    ap.add_argument("--no-flat", action="store_true", help="the rewrite with --no-flat (channels-last region kept 4D) instead of flat")
+    ap.add_argument("--both", action="store_true", help="both rewrites: --no-flat and flat")
     a = ap.parse_args()
     path = export_timm(a.model.split(":", 1)[1]) if a.model.startswith("timm:") else Path(a.model)
     m = onnx.load(path)
-    m2, st = rewrite(m)
-    print({k: v for k, v in st.items()})
-    variants = [("original", m), ("nhwc", m2)]
-    if a.flat:
-        m3, st3 = rewrite(m, flat=True)
-        print({k: v for k, v in st3.items() if "flat" in k})
-        variants.append(("nhwc-flat", m3))
+    variants = [("original", m)]
+    for flat, tag in ((False, "nhwc"), (True, "nhwc-flat")):
+        if a.both or flat != a.no_flat:
+            m2, st = rewrite(m, flat=flat)
+            print(tag, {k: v for k, v in st.items()})
+            variants.append((tag, m2))
     rest = tuple(int(v) for v in a.shape.split("x"))
     bs = [int(b) for b in a.batches.split(",")]
     shapes = {a.input: ((1,) + rest, (bs[-1],) + rest, (bs[-1],) + rest)}
