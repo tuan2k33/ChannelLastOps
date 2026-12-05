@@ -49,7 +49,7 @@ with twine (the token is theirs).
 
 ## Architecture
 
-`rewrite(model, io, conv, skip, flat)` in `channellast/rewrite.py` runs these steps:
+`rewrite(model, io, skip, flat)` in `channellast/rewrite.py` runs these steps:
 
 1. **`core.Ctx`** runs ONNX shape inference (data_prop) and holds the graph facts: shapes, constants, producer and consumer maps. It
    also holds what is being built: the new nodes, `phys[(tensor, L)]` (physical name of a logical tensor in layout L: 0 = original,
@@ -75,13 +75,13 @@ with twine (the token is theirs).
    in where a region starts and out where an op needs the spatial axes. It needs static spatial dims.
 
 Op groups (`conv`, `pool`, `norm`, `space`, `sample`) each expose `OPS = {op_type: Lower(can, emit, data_in, data_out, fixed)}`. Plugins
-(`dwconv`, `pool`, `grid_sample`, `roi_align`) live in the same file as their lowering:
+(`dwconv`, `pool`, `group_norm`, `grid_sample`, `roi_align`) live in the same file as their lowering:
 - `@trtp.register` gives the output shape.
 - `@trtp.autotune` gives the types, formats and tactics.
 - `@trtp.aot_impl` returns the PTX from `plugin.ptx(CUDA_SOURCE, **defines)`, with constants baked in as `#define`s, plus the launch
   grid and SymInt extra args.
 
-The ONNX node is created by `plugin.node` (domain `nhwc`, `plugin_namespace`, `aot=1`). Importing `channellast.conv/pool/sample`
+The ONNX node is created by `plugin.node` (domain `nhwc`, `plugin_namespace`, `aot=1`). Importing `channellast.conv/pool/norm/sample`
 registers the plugins: `engine.py` does it, and so must any builder of such an ONNX.
 
 INT8 in `conv.py`:
@@ -122,3 +122,8 @@ INT8 in `conv.py`:
   input tile with halo was slower (5.0-7.9 ms) than register tiles; ncu needs root here (ERR_NVGPUCTRPERM).
 - NVRTC needs `cuda_fp16.h` on an include path (`plugin.include()` looks in CHANNELLAST_CUDA_INCLUDE, $CUDA_HOME, /usr/local/cuda,
   then the pip nvidia/cu*/include).
+- Every Max/AveragePool goes to the pool plugin and Instance/GroupNorm to `nhwc::group_norm` (2026-12-05): the standard-op forms
+  (crop + Reshape + ReduceMean, Reduce/Sub/Mul/Div) made poor TensorRT kernels (AvgPool 0.52x, InstanceNorm 0.13x vs the op alone).
+  Dense convs have no lowering: im2col (0.37-0.68x) and shift-and-accumulate (0.21-0.41x, TensorRT materializes every slice and
+  partial sum) both lost to TensorRT's implicit-GEMM conv, so they stay NCHW. Per-op target (user): ours >= 0.8x the original op
+  alone at batch 64 (`channellast bench-ops`).

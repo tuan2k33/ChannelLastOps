@@ -8,13 +8,15 @@
   not in the pip package).
 
 ## Done 2026-12-05
+- Per-op fixes: `nhwc::group_norm` plugin (InstanceNorm 0.13x -> 1.00x, GroupNorm 0.44x -> 1.01x), all pools on the plugin
+  (AvgPool 2x2 0.52x -> 1.01x), GridSample 0.62x -> 1.58x; im2col removed; 109 tests; cross/ mirrors the new plugins.
 - dwconv half2 kernel (18 ConvNeXt-T layers 4.7 -> 3.7 ms at batch 64; copy bound 3.1 ms), flat by default (`--no-flat`), README
   table re-measured on driver 621.47, per-op table (`channellast bench-ops`), 99 tests pass.
 
 ## Next
-- Per-op regressions found by bench-ops (only matter if a model hits them): InstanceNorm and GridSample slower than TensorRT's own op
-  even with its transposes (2.6x, 2.7x); AveragePool k == s and GroupNorm slower than the op alone; INT8 1x1 / patchify MatMuls slower
-  with 3-4.5x the error of TensorRT's INT8 convs; dwconv at batch 1 slower than the NCHW conv alone (grid too small).
+- Per-op (user target >= 0.8x vs the original op alone at batch 64): all rows pass except INT8 Conv 2x2/2 (0.79x, TensorRT's own
+  timed faster this session) and INT8 1x1 (0.86x, ~3x TensorRT's error). Batch 1: norm plugin and GridSample 0.27-0.33x (one block
+  per image; a cross-block split of the spatial reduction would fix it, also for GroupNorm with few large groups).
 - flat with dynamic H/W (Reshape from Shape at run time, H/W into the plugin at run time instead of fh/fw attributes): for detectors
   that run at the native image size.
 - ONNX schema for the `nhwc` ops (onnx.defs.register_schema) so checker / shape inference / netron understand the rewritten graph:
