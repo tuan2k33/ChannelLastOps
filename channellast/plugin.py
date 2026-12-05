@@ -20,10 +20,25 @@ def arch():
 
 
 @cache
+def include():
+    """Folder with cuda_fp16.h for NVRTC: CHANNELLAST_CUDA_INCLUDE, $CUDA_HOME / $CUDA_PATH, /usr/local/cuda, or the pip CUDA runtime
+    (nvidia-cuda-runtime: site-packages/nvidia/cu*/include)."""
+    import glob, sys
+    dirs = [os.environ.get("CHANNELLAST_CUDA_INCLUDE")] + [os.path.join(os.environ[k], "include") for k in ("CUDA_HOME", "CUDA_PATH")
+                                                           if os.environ.get(k)] + ["/usr/local/cuda/include"]
+    dirs += [d for p in sys.path for d in sorted(glob.glob(os.path.join(p, "nvidia", "cu*", "include")), reverse=True)]
+    for d in filter(None, dirs):
+        if os.path.exists(os.path.join(d, "cuda_fp16.h")):
+            return d
+    raise RuntimeError("cuda_fp16.h not found for NVRTC: install a CUDA toolkit or `pip install nvidia-cuda-runtime`, "
+                       "or set CHANNELLAST_CUDA_INCLUDE")
+
+
+@cache
 def ptx(src, **defines):
     from cuda.core import Program, ProgramOptions
     head = "".join(f"#define {k} {v}\n" for k, v in defines.items())
-    opts = ProgramOptions(arch=arch(), std="c++17", include_path=["/usr/local/cuda/include"])
+    opts = ProgramOptions(arch=arch(), std="c++17", include_path=[include()])
     return Program(head + HEADER + src, "c++", opts).compile("ptx").code
 
 

@@ -1,18 +1,18 @@
 """Original vs NHWC-rewritten ONNX on TensorRT: GPU time per batch size, output cosine, and where the time goes (trtexec per-kernel profile:
 transposes / reformats vs the rest).
-    python bench.py timm:convnext_tiny                      # exported FP16, dynamic batch, 224x224 (cache/); original vs rewritten
-    python bench.py timm:convnext_tiny --both               # original vs rewritten with --no-flat vs rewritten (flat, the default)
-    python bench.py model.onnx --input x --shape 3x224x224  # any ONNX with a dynamic batch axis (shape without the batch)
-    python bench.py model.onnx --input image --shape 32x32x3 --nhwc-input   # e.g. an NHWC uint8 image input"""
+    channellast bench timm:convnext_tiny                      # exported FP16, dynamic batch, 224x224 (cache/); original vs rewritten
+    channellast bench timm:convnext_tiny --both               # original vs rewritten with --no-flat vs rewritten (flat, the default)
+    channellast bench model.onnx --input x --shape 3x224x224  # any ONNX with a dynamic batch axis (shape without the batch)
+    channellast bench model.onnx --input image --shape 224x224x3 --dtype uint8   # e.g. an NHWC uint8 image input"""
 import argparse, json, re, subprocess
 from pathlib import Path
 
 import numpy as np, onnx, torch
 
-from channellast import rewrite
-from channellast.engine import Engine, build
+from . import rewrite
+from .engine import Engine, build
 
-CACHE = Path(__file__).resolve().parent / "cache"
+CACHE = Path("cache")  # in the working directory
 
 
 def export_timm(name):
@@ -36,8 +36,8 @@ def profile(engine_path, inp, shape):
     return len(rows), move, sum(r["averageMs"] for r in rows)
 
 
-def main():
-    ap = argparse.ArgumentParser()
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="channellast bench", description=__doc__.split(chr(10))[0])
     ap.add_argument("model")
     ap.add_argument("--input", default="x")
     ap.add_argument("--shape", default="3x224x224")
@@ -46,7 +46,7 @@ def main():
     ap.add_argument("--dtype", default="float16")
     ap.add_argument("--no-flat", action="store_true", help="the rewrite with --no-flat (channels-last region kept 4D) instead of flat")
     ap.add_argument("--both", action="store_true", help="both rewrites: --no-flat and flat")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     path = export_timm(a.model.split(":", 1)[1]) if a.model.startswith("timm:") else Path(a.model)
     m = onnx.load(path)
     variants = [("original", m)]

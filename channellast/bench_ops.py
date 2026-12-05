@@ -1,5 +1,5 @@
 """Per-op regression table: each lowering / plugin on its own at realistic sizes, against the original ONNX op on TensorRT.
-    python bench_ops.py [--only dwconv] [--batches 1,64] [--opt-level 3]       # markdown table on stdout and in cache/bench_ops.md
+    channellast bench-ops [--only dwconv] [--batches 1,64] [--opt-level 3]       # markdown table on stdout and in cache/bench_ops.md
 Per case and batch size:
 - original: the single-op graph as it is (NCHW in and out), TensorRT;
 - original + T: the same with the NHWC <-> NCHW transposes a channels-last neighbour needs (NHWC in and out), TensorRT;
@@ -12,13 +12,13 @@ from pathlib import Path
 import numpy as np, onnx, onnxruntime as ort, tensorrt as trt
 from onnx import TensorProto as TP, helper as h, numpy_helper as nh
 
-from channellast import rewrite
-from channellast.core import perm, pinv
-from channellast.engine import LOG, Engine, build
+from . import rewrite
+from .core import perm, pinv
+from .engine import LOG, Engine, build
 
 trt.init_libnvinfer_plugins(LOG, "")  # TensorRT's own ROIAlign plugin, for the original RoiAlign graph
 
-CACHE = Path(__file__).resolve().parent / "cache"
+CACHE = Path("cache")  # in the working directory
 rng = np.random.default_rng(0)
 
 
@@ -179,12 +179,12 @@ def err(y, ref):
     return d, float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
 
 
-def main():
-    ap = argparse.ArgumentParser()
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="channellast bench-ops", description=__doc__.split(chr(10))[0])
     ap.add_argument("--only", default="", help="comma-separated groups or name substrings")
     ap.add_argument("--batches", default="1,64")
     ap.add_argument("--opt-level", type=int, default=3)
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     bs = [int(b) for b in a.batches.split(",")]
     keys = [k for k in a.only.split(",") if k]
     rows = ["| Op | Shape (C @ HxW) | Batch | Original ms | Original + T ms | Ours ms | vs original | vs original + T | "

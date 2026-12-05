@@ -2,12 +2,31 @@
 name = "channellast"
 version = "0.1.0"
 description = "Channels-last rewrite of the ONNX ops fixed to NCHW (Conv, pools, norms...) for TensorRT: standard ops + AOT NVRTC plugins"
+readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
-dependencies = ["onnx", "numpy", "tensorrt", "cuda-core"]
+authors = [{ name = "tuan2k33" }]
+keywords = ["tensorrt", "onnx", "nhwc", "channels-last", "convnext", "cuda", "plugin"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["onnx", "numpy", "tensorrt", "cuda-core[cu13]", "nvidia-cuda-runtime"]
+
+[project.optional-dependencies]
+bench = ["torch", "timm", "onnxruntime"]
+
+[project.scripts]
+channellast = "channellast.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/tuan2k33/channellast"
+Issues = "https://github.com/tuan2k33/channellast/issues"
 
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]

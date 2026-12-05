@@ -2,13 +2,11 @@
 import time
 from pathlib import Path
 
-import numpy as np, tensorrt as trt, torch
+import tensorrt as trt
 
 from . import conv, pool, sample  # noqa: F401  (registers the plugins)
 
 LOG = trt.Logger(trt.Logger.WARNING)
-TORCH = {trt.float32: torch.float32, trt.float16: torch.float16, trt.int8: torch.int8, trt.int32: torch.int32, trt.int64: torch.int64,
-         trt.bool: torch.bool, trt.uint8: torch.uint8, trt.bfloat16: torch.bfloat16}
 
 
 def build(onnx_model, engine_path=None, shapes=None, opt_level=3, verbose_layers=False):
@@ -38,7 +36,13 @@ def build(onnx_model, engine_path=None, shapes=None, opt_level=3, verbose_layers
 
 
 class Engine:
+    """Runs a built engine on torch CUDA tensors (torch is only needed here, not to build)."""
+
     def __init__(self, plan):
+        global torch
+        import torch
+        self.dt = {trt.float32: torch.float32, trt.float16: torch.float16, trt.int8: torch.int8, trt.int32: torch.int32,
+                   trt.int64: torch.int64, trt.bool: torch.bool, trt.uint8: torch.uint8, trt.bfloat16: torch.bfloat16}
         plan = Path(plan).read_bytes() if isinstance(plan, (str, Path)) else plan
         self.engine = trt.Runtime(LOG).deserialize_cuda_engine(plan)
         self.ctx = self.engine.create_execution_context()
@@ -52,13 +56,13 @@ class Engine:
         self.keep = []
         for n, x in zip(self.inputs, xs):
             x = torch.as_tensor(x).cuda().contiguous()
-            x = x.to(TORCH[self.engine.get_tensor_dtype(n)])
+            x = x.to(self.dt[self.engine.get_tensor_dtype(n)])
             self.keep.append(x)
             self.ctx.set_input_shape(n, tuple(x.shape))
             self.ctx.set_tensor_address(n, x.data_ptr())
         outs = []
         for n in self.outputs:
-            o = torch.empty(tuple(self.ctx.get_tensor_shape(n)), dtype=TORCH[self.engine.get_tensor_dtype(n)], device="cuda")
+            o = torch.empty(tuple(self.ctx.get_tensor_shape(n)), dtype=self.dt[self.engine.get_tensor_dtype(n)], device="cuda")
             self.ctx.set_tensor_address(n, o.data_ptr())
             outs.append(o)
         self.outs = outs
